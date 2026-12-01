@@ -54,6 +54,7 @@ umx-adapter-azure-openai = { path = "crates/umx-adapter-azure-openai" }
 umx-adapter-llamacpp = { path = "crates/umx-adapter-llamacpp" }
 umx-adapter-model-fetch = { path = "crates/umx-adapter-model-fetch" }
 umx-protocol = { path = "crates/umx-protocol" }
+umx-conn = { path = "crates/umx-conn" }
 umx-compose = { path = "crates/umx-compose" }
 umx-daemon = { path = "crates/umx-daemon" }
 umx-cli = { path = "crates/umx-cli" }
