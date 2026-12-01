@@ -93,6 +93,24 @@ fn a_closed_peer_reads_as_the_end_after_its_bytes() {
 }
 
 #[test]
+fn a_listener_end_that_wrote_and_closed_is_still_read_to_its_end() {
+    // The daemon answers, shuts down and drops its end before a slow client reads (a busy refusal does this).
+    let path = fresh("gone");
+    let listener = Listener::bind(&path).unwrap();
+    let mut c = Stream::connect(&path).unwrap();
+    let mut s = listener.accept().unwrap();
+    let reply: Vec<u8> = (0..30_000u32).map(|i| i as u8).collect();
+    s.write_all(&reply).unwrap();
+    let _ = s.shutdown(Shutdown::Both);
+    drop(s);
+    drop(listener);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut got = Vec::new();
+    c.read_to_end(&mut got).unwrap();
+    assert_eq!(got, reply);
+}
+
+#[test]
 fn a_write_to_a_closed_peer_fails() {
     let (a, b) = Stream::pair().unwrap();
     drop(b);

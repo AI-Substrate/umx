@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
     GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -139,6 +139,8 @@ fn overlapped(
     if unsafe { GetOverlappedResult(h, &ov, &mut n, 1) } == 0 {
         // SAFETY: no arguments.
         return match unsafe { GetLastError() } {
+            // Bytes a cancelled operation already moved still count, or the chunk framing would lose its place.
+            ERROR_OPERATION_ABORTED if n > 0 => Ok(n as usize),
             ERROR_OPERATION_ABORTED => Err(ErrorKind::TimedOut.into()),
             err => Err(io::Error::from_raw_os_error(err as i32)),
         };
@@ -377,21 +379,34 @@ impl Listener {
 
     pub(crate) fn accept(&self) -> io::Result<Stream> {
         let mut next = self.lock();
-        let mut inst = match next.take() {
-            Some(inst) => inst,
-            None => self.instance(false)?,
-        };
-        if !inst.pending {
+        let mut inst = loop {
+            let mut inst = match next.take() {
+                Some(inst) => inst,
+                None => self.instance(false)?,
+            };
+            if inst.pending {
+                break inst;
+            }
             // SAFETY: `ov` is boxed and owned by `inst`, which waits for the connect before it is freed.
-            if unsafe { ConnectNamedPipe(inst.pipe.0, &mut *inst.ov) } == 0 {
-                // SAFETY: no arguments.
-                match unsafe { GetLastError() } {
-                    ERROR_PIPE_CONNECTED => {}
-                    ERROR_IO_PENDING => inst.pending = true,
-                    err => return Err(io::Error::from_raw_os_error(err as i32)),
+            if unsafe { ConnectNamedPipe(inst.pipe.0, &mut *inst.ov) } != 0 {
+                break inst;
+            }
+            // SAFETY: no arguments.
+            match unsafe { GetLastError() } {
+                ERROR_PIPE_CONNECTED => break inst,
+                ERROR_IO_PENDING => {
+                    inst.pending = true;
+                    break inst;
+                }
+                // A client came and went before the connect: a fresh instance listens before this one closes, so
+                // the name never goes missing.
+                ERROR_NO_DATA => *next = Some(self.instance(false)?),
+                err => {
+                    *next = self.instance(false).ok();
+                    return Err(io::Error::from_raw_os_error(err as i32));
                 }
             }
-        }
+        };
         if inst.pending {
             let wait = if self.nonblocking.load(Ordering::SeqCst) {
                 0
@@ -412,7 +427,9 @@ impl Listener {
             let ok = unsafe { GetOverlappedResult(inst.pipe.0, &*inst.ov, &mut n, 0) } != 0;
             inst.pending = false;
             if !ok {
-                return Err(last_error());
+                let e = last_error();
+                *next = self.instance(false).ok();
+                return Err(e);
             }
         }
         // Keep one instance listening, so a client never finds the name missing between accepts.
