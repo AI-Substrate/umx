@@ -175,7 +175,7 @@ impl Fix {
                         #[cfg(windows)]
                         let tightened = {
                             let _ = to;
-                            Ok(())
+                            Ok::<(), std::io::Error>(())
                         };
                         tightened.map_err(|_| "chmod failed")
                     }

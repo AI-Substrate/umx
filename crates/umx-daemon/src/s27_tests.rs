@@ -146,7 +146,9 @@ fn daemon(
 ) -> Daemon {
     let file = root.join("home/config.toml");
     fs::write(&file, config).unwrap();
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    // Windows: the file inherits the profile's ACL (ruling 7).
+    #[cfg(unix)]
+    fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
     let cfg = Config::at(root.join("home"), Some(true)).roots([root.to_str().unwrap()]);
     let (mut services, settings) = umx_compose::compose_with_config(umx_compose::Mode::Real, &cfg);
     if let Some((name, e)) = running {
