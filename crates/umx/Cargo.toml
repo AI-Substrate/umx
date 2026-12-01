@@ -29,6 +29,7 @@ umx-core.workspace = true
 
 [dev-dependencies]
 umx-fakes.workspace = true
+umx-conn.workspace = true
 
 [features]
 test-driver = []
