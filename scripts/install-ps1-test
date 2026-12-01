@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016 # the bad versions and the PowerShell commands are literal text
-# Proves install.ps1 (ws012 s13) with PowerShell 7 (`pwsh`) and a stub `wsl.exe` on PATH: no Windows, no WSL, no
-# network. The stub answers `wsl.exe -l -v` as WSL does (UTF-16LE, or UTF-8 when it honours WSL_UTF8=1) from a planted
+# Proves install.ps1's -Wsl install (ws012 s13) with PowerShell 7 (`pwsh`) and a stub `wsl.exe` on PATH: no Windows,
+# no WSL, no network. The stub answers `wsl.exe -l -v` as WSL does (UTF-16LE, or UTF-8 when it honours WSL_UTF8=1) from a planted
 # list, and runs `wsl.exe -d <distro> -e sh -c <script> sh <releases> [<version>]` for real here, with a fake curl that
 # answers /releases/latest and serves a release's fake install.sh and its SHA256SUMS: so the sh script install.ps1 sends
 # into WSL, its downloads, its check of install.sh against SHA256SUMS and its exit code, run as they would there.
-# Each case runs install.ps1 as a file; three more run it the ways docs/install.md gives: `irm ... | iex` and
-# `& ([scriptblock]::Create((irm ...))) -Version`; four more check those leave the caller's session as it was. Windows
-# PowerShell 5.1, the real wsl.exe and its command-line parsing are untested here (ws012 s15 checks them on a Windows
-# machine).
+# Each case runs install.ps1 as a file with -Wsl; more run it the ways docs/install.md gives:
+# `& ([scriptblock]::Create((irm ...))) -Version x -Wsl`, and `irm ... | iex`, which is the native install and refuses
+# here, off Windows, with nothing run; four more check those leave the caller's session as it was. The native install
+# itself runs on Windows (scripts/install-ps1-native-test, on check.yml's Windows legs). Windows PowerShell 5.1, the
+# real wsl.exe and its command-line parsing are untested here.
 set -euo pipefail
 unset UMX_VERSION WSL_UTF8
 
@@ -114,7 +115,7 @@ $umxLeakSnap = {
 $umxLeakBefore = & $umxLeakSnap
 try {
     if ($umxLeakMode -eq 'iex') { Get-Content -Raw $umxLeakPs1 | Invoke-Expression }
-    else { & ([scriptblock]::Create((Get-Content -Raw $umxLeakPs1))) -Version 0.1.0 }
+    else { & ([scriptblock]::Create((Get-Content -Raw $umxLeakPs1))) -Version 0.1.0 -Wsl }
 } catch { "caught: $_" }
 "after: LASTEXITCODE $LASTEXITCODE"
 $umxLeakAfter = & $umxLeakSnap
@@ -135,13 +136,14 @@ run() {
     : >"$case_dir/log"
     local path="$work/win:/usr/bin:/bin"
     if [ "${NO_WSL-}" = 1 ]; then path="/usr/bin:/bin"; fi
-    local cmd=("$pwsh" -NoProfile -NonInteractive -File "$repo/install.ps1" "$@")
+    local cmd=("$pwsh" -NoProfile -NonInteractive -File "$repo/install.ps1" -Wsl "$@")
+    if [ "${NATIVE-}" = 1 ]; then cmd=("$pwsh" -NoProfile -NonInteractive -File "$repo/install.ps1" "$@"); fi
     if [ "$mode" = iex ]; then
         cmd=("$pwsh" -NoProfile -NonInteractive -Command
             "Get-Content -Raw '$repo/install.ps1' | Invoke-Expression; \"after iex: LASTEXITCODE \$LASTEXITCODE\"")
     elif [ "$mode" = scriptblock ]; then
         cmd=("$pwsh" -NoProfile -NonInteractive -Command
-            "& ([scriptblock]::Create((Get-Content -Raw '$repo/install.ps1'))) $*; \"after scriptblock: LASTEXITCODE \$LASTEXITCODE\"")
+            "& ([scriptblock]::Create((Get-Content -Raw '$repo/install.ps1'))) $* -Wsl; \"after scriptblock: LASTEXITCODE \$LASTEXITCODE\"")
     elif [ "${mode#leak-}" != "$mode" ]; then
         cmd=("$pwsh" -NoProfile -NonInteractive -Command
             "\$umxLeakMode='${mode#leak-}'; \$umxLeakPs1='$repo/install.ps1'; . '$work/leak.ps1'")
@@ -213,6 +215,10 @@ expect_not_run() {
 ascii=$(LC_ALL=C grep -c '[^[:print:][:space:]]' "$repo/install.ps1" || true)
 if [ "$ascii" = 0 ]; then ok "install.ps1 is ASCII (Windows PowerShell 5.1 reads a file without a BOM as ANSI)"; else
     rc=-; out="$ascii lines"; log=; fail "ascii" "install.ps1 has non-ASCII bytes"; fi
+
+NATIVE=1 run native-off-windows file
+expect_refused "no -Wsl, off Windows: the native install refuses" "install.ps1 installs umx on Windows" "use install.sh"
+[[ "$log" != *wsl.exe* ]] || fail "native-off-windows" "called wsl.exe"
 
 NO_WSL=1 run no-wsl file
 expect_refused "no wsl.exe" "WSL is not installed on this Windows" "wsl --install"
@@ -287,20 +293,21 @@ expect_not_run "no curl inside WSL: not run" "curl is not installed in this WSL 
 LINUX="$work/linux-nosum" run no-sum file
 expect_not_run "no sha256sum or shasum inside WSL: not run" "neither sha256sum nor shasum is installed in this WSL distro"
 
-UMX_VERSION=0.1.0 run iex-ok iex
-if [ "$rc" = 0 ] && has "after iex: LASTEXITCODE 0" && grep -qxF "install.sh ran with 2 arguments: [--version] [0.1.0]" <<<"$log"; then
-    ok "irm | iex: installs, sets LASTEXITCODE 0 and leaves the session running"
-else fail "iex-ok" "want exit 0 and the line after iex"; fi
+run iex-native iex
+if [ "$rc" != 0 ] && has "install.ps1 installs umx on Windows" && has "umx was not installed (exit code 1" && ! has "after iex" &&
+    [[ "$log" != *wsl.exe* ]]; then
+    ok "irm | iex: the native install, refused off Windows, ends with an error and runs nothing"
+else fail "iex-native" "want a non-zero exit, the refusal and the error"; fi
 
 run scriptblock scriptblock -Version 0.1.0
 if [ "$rc" = 0 ] && has "after scriptblock: LASTEXITCODE 0" && grep -qxF "install.sh ran with 2 arguments: [--version] [0.1.0]" <<<"$log"; then
     ok "& ([scriptblock]::Create((irm ...))) -Version 0.1.0: installs that version and leaves the session running"
 else fail "scriptblock" "want exit 0, the version passed and the line after"; fi
 
-RC=4 run iex-fail iex
-if [ "$rc" != 0 ] && has "umx was not installed (exit code 4" && ! has "after iex"; then
-    ok "irm | iex: a failed install ends with an error (pwsh -Command exits $rc)"
-else fail "iex-fail" "want a non-zero exit and the error"; fi
+RC=4 run sb-fail scriptblock -Version 0.1.0
+if [ "$rc" != 0 ] && has "umx was not installed (exit code 4" && ! has "after scriptblock"; then
+    ok "scriptblock -Wsl: a failed install ends with an error (pwsh -Command exits $rc)"
+else fail "sb-fail" "want a non-zero exit and the error"; fi
 
 # The caller's session is untouched (reviewer B1): an iex or scriptblock run, installed or refused, sets no variable or
 # function and no StrictMode in it, and leaves its $Version and $umxInstall as they were.
@@ -310,17 +317,14 @@ expect_session_kept() {
     if ! has "caller session unchanged" || has "LEAK "; then fail "$name" "the caller's session changed"; return; fi
     ok "$name"
 }
-UMX_VERSION=0.1.0 run leak-iex-ok leak-iex
-expect_session_kept "irm | iex, installed: the caller's session is unchanged" 0
-grep -qxF "install.sh ran with 2 arguments: [--version] [0.1.0]" <<<"$log" || fail "leak-iex-ok" "install.sh did not run"
-NO_WSL=1 run leak-iex-refused leak-iex
-expect_session_kept "irm | iex, refused: the caller's session is unchanged" 1
+run leak-iex-refused leak-iex
+expect_session_kept "irm | iex, refused off Windows: the caller's session is unchanged" 1
 has "caught: install.ps1: umx was not installed (exit code 1" || fail "leak-iex-refused" "no error after the refusal"
 run leak-sb-ok leak-scriptblock
-expect_session_kept "scriptblock -Version 0.1.0, installed: the caller's session is unchanged" 0
+expect_session_kept "scriptblock -Version 0.1.0 -Wsl, installed: the caller's session is unchanged" 0
 grep -qxF "install.sh ran with 2 arguments: [--version] [0.1.0]" <<<"$log" || fail "leak-sb-ok" "-Version did not reach install.sh"
 NO_WSL=1 run leak-sb-refused leak-scriptblock
-expect_session_kept "scriptblock -Version 0.1.0, refused: the caller's session is unchanged" 1
+expect_session_kept "scriptblock -Version 0.1.0 -Wsl, refused: the caller's session is unchanged" 1
 
 if [ "$fails" -gt 0 ]; then
     echo "install-ps1-test: $fails failed" >&2

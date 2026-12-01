@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# The gate on native Windows (x86_64-pc-windows-msvc and aarch64-pc-windows-msvc), run in Git Bash: `just check`'s
+# build, clippy, test, arch and walkthrough steps, with the build settings scripts/cargo-slot sets. The shell-script
+# self-tests, fmt and the seed checks are the same on every platform and run on the Linux and macOS legs. Then the
+# native install.ps1 against a release folder made from this build (scripts/install-ps1-native-test).
+# .github/workflows/check.yml runs it on its Windows legs; on a Windows machine with Rust, MSVC, cmake and LLVM, run
+# it from the repository root, after `git config --global core.longpaths true` (llama.cpp's submodule holds paths over
+# 260 characters).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
+
+step() {
+    echo "::group::check-windows: $*"
+    "$@"
+    echo "::endgroup::"
+}
+
+step cargo build --workspace --all-targets --locked
+features="$(cargo run -q -p umx-arch --locked -- gate-features)"
+step cargo clippy --workspace --all-targets --features "$features" --locked -- -D warnings
+step cargo test --workspace --exclude umx-arch --features umx/test-driver --locked
+step cargo test -p umx-compose --features stub --locked --test compose
+step cargo test -p umx-arch --locked -- --nocapture
+step cargo test -p umx --features stub --locked --test walkthrough
+if [ -x scripts/install-ps1-native-test ]; then
+    step cargo build -p umx --locked
+    step scripts/install-ps1-native-test target/debug/umx.exe
+fi
+echo "check-windows: passed"

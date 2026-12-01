@@ -644,7 +644,7 @@
 				},
 				{
 					"id": "d-4",
-					"decision": "Rules are data, with one canonical machine policy: crates/umx-arch/rules.toml. It holds each crate's allowed workspace and external crates (with dependency kind and features), the capability owners (r-vendor-crates-owned), the port rows and the re-exports allowed by name (E-2). This blueprint keeps the r-* rows (the meaning) and the layer table below, which `cargo run -p umx-arch -- render` produces from rules.toml; umx-arch fails if the ids differ or the table here differs from the render. Layer table (normal dependencies): umx-core: none; umx-graph: umx-core; umx-cypher: none; umx-query: umx-core, umx-graph, umx-cypher; umx-services: umx-core, umx-graph, umx-query; umx-contracts: umx-core; umx-fakes: umx-core; umx-adapter-*: umx-core; umx-protocol: none; umx-compose: umx-core, umx-graph, umx-services, umx-adapter-*, umx-fakes (optional, feature stub); umx-daemon: umx-compose, umx-services, umx-core, umx-protocol; umx-cli: umx-protocol; umx: umx-cli, umx-daemon, umx-protocol, umx-compose, umx-core; umx-bench: umx-compose, umx-services, umx-core, umx-graph, umx-query; umx-arch: none. umx-contracts and umx-arch appear only as dev-dependencies.",
+					"decision": "Rules are data, with one canonical machine policy: crates/umx-arch/rules.toml. It holds each crate's allowed workspace and external crates (with dependency kind and features), the capability owners (r-vendor-crates-owned), the port rows and the re-exports allowed by name (E-2). This blueprint keeps the r-* rows (the meaning) and the layer table below, which `cargo run -p umx-arch -- render` produces from rules.toml; umx-arch fails if the ids differ or the table here differs from the render. Layer table (normal dependencies): umx-core: none; umx-graph: umx-core; umx-cypher: none; umx-query: umx-core, umx-graph, umx-cypher; umx-services: umx-core, umx-graph, umx-query; umx-contracts: umx-core; umx-fakes: umx-core; umx-adapter-*: umx-core, umx-conn; umx-protocol: none; umx-conn: none; umx-compose: umx-core, umx-graph, umx-services, umx-adapter-*, umx-fakes (optional, feature stub); umx-daemon: umx-compose, umx-services, umx-core, umx-protocol, umx-conn; umx-cli: umx-protocol, umx-conn; umx: umx-cli, umx-daemon, umx-protocol, umx-compose, umx-core, umx-conn; umx-bench: umx-compose, umx-services, umx-core, umx-graph, umx-query; umx-arch: none. umx-contracts and umx-arch appear only as dev-dependencies.",
 					"why": "One editable policy, with the human copy generated and checked, so a policy change cannot hide behind unchanged ids (first review). Cargo already refuses cycles and undeclared crates, so an allow-list per crate covers every inward-dependency rule.",
 					"realises": [
 						"../prds/001-concept-graph.dd.json#requirements/req-44"
@@ -1107,6 +1107,11 @@
 					"date": "2026-11-12",
 					"by": "coder for the architect, F133 plan 155",
 					"change": "r-no-std-reexport added: no std, std::os, std::os::unix, std fs path or glob of one re-exported wider than private, in any workspace crate. r-fs-in-adapters reads a use path not rooted at std, core or alloc at every later segment that is a name for std, closing the private-module-path escape (a reviewer's N1). A private alias of std::fs or std::os::unix::fs counts as a name for std, so a re-export through it is refused too (reviewer R302-B1)."
+				},
+				{
+					"date": "2026-12-02",
+					"by": "coder, prime ruling (native Windows build)",
+					"change": "umx-conn added: a leaf crate, the one connection seam (Unix sockets; owner-only named pipes on Windows) that the CLI, the daemon and the adapters use. d-4 gains umx-conn: none, and umx-conn in umx-adapter-*, umx-daemon, umx-cli and umx; r-cli-is-a-client allows it. windows-sys is owned by umx-conn, umx-adapter-fs and umx-adapter-system."
 				}
 			]
 		}
