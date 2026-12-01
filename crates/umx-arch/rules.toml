@@ -33,7 +33,7 @@ id = "r-vendor-crates-owned"
 [[rule]]
 id = "r-cli-is-a-client"
 crate = "umx-cli"
-allow = ["umx-protocol"]
+allow = ["umx-protocol", "umx-conn"]
 
 [[rule]]
 id = "r-contracts-dev-only"
@@ -145,7 +145,7 @@ id = "r-rules-fire"
 "libc" = ["umx-adapter-fs", "umx-adapter-system"]
 # Windows only (cfg(windows)): free disk space, no-replace rename, process liveness and job-object kill, and the HKCU Run
 # key for the per-user daemon start. Calls stay in small wrappers, as libc's do.
-"windows-sys" = ["umx-adapter-fs", "umx-adapter-system"]
+"windows-sys" = ["umx-adapter-fs", "umx-adapter-system", "umx-conn"]
 # HTTP client: the hosted embedder adapter, sync (architect ruling 2026-11-10: no async runtime, no Azure SDK), and
 # the model fetcher (ws004 s14), its second owner, so the local embedder crate has no network dependency.
 "ureq" = ["umx-adapter-azure-openai", "umx-adapter-model-fetch"]
@@ -208,13 +208,20 @@ external = []
 
 [[crate]]
 name = "umx-adapter-*"
-workspace = ["umx-core"]
+workspace = ["umx-core", "umx-conn"]
 external = ["notify*", "ulid", "ureq", "llama-cpp-2", "llama-cpp-sys-2", "sha2", "serde", "serde_json", "libc", "windows-sys"]
 
 [[crate]]
 name = "umx-protocol"
 workspace = []
 external = ["serde", "serde_json"]
+
+# The one connection seam (Unix sockets; owner-only named pipes on Windows) for the CLI, the daemon and the view
+# helper's report socket. A leaf: std on Unix, windows-sys on Windows, no workspace crates.
+[[crate]]
+name = "umx-conn"
+workspace = []
+external = ["windows-sys"]
 
 [[crate]]
 name = "umx-compose"
@@ -224,17 +231,17 @@ external = []
 
 [[crate]]
 name = "umx-daemon"
-workspace = ["umx-compose", "umx-services", "umx-core", "umx-protocol"]
+workspace = ["umx-compose", "umx-services", "umx-core", "umx-protocol", "umx-conn"]
 external = ["tokio", "serde_json"]
 
 [[crate]]
 name = "umx-cli"
-workspace = ["umx-protocol"]
+workspace = ["umx-protocol", "umx-conn"]
 external = []
 
 [[crate]]
 name = "umx"
-workspace = ["umx-cli", "umx-daemon", "umx-protocol", "umx-compose", "umx-core"]
+workspace = ["umx-cli", "umx-daemon", "umx-protocol", "umx-compose", "umx-core", "umx-conn"]
 external = []
 
 [[crate]]
