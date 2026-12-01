@@ -115,7 +115,7 @@
 				},
 				{
 					"id": "n-13",
-					"text": "Windows, for now (decided 2026-11-10). umx targets macOS and Linux. If it comes later, the CLI-to-daemon transport becomes a named pipe and the service uses Task Scheduler; both sit behind adapters."
+					"text": "Windows was out of scope until 2026-12-02 (decided 2026-11-10; D76b then allowed it only inside WSL 2). The 2 Dec 2026 ruling replaced both: umx ships a native Windows build (x64 and Arm64), the CLI-to-daemon transport is an owner-only named pipe and the per-user service is the HKCU Run key, both behind the connection seam and the service adapter."
 				},
 				{
 					"id": "n-14",
@@ -991,7 +991,7 @@
 				{
 					"id": "req-86",
 					"title": "A persistent daemon",
-					"statement": "`umx daemon install` sets the daemon up as a per-user service (a launchd agent on macOS, a systemd user unit on Linux) that starts at login, restarts after a crash, keeps logs in `$UMX_HOME`, and is upgraded by `just dev` and by reinstalling umx; `umx daemon uninstall` removes it. Running the daemon by hand (`umx daemon start`) still works, and starting a second one still refuses with daemon_already_running. `umx daemon restart` restarts a running daemon and never starts one from nothing: it waits for queued writes, then restarts through the service manager when the installed service runs that daemon, else in place with the same pid and flags. `umx daemon service` reports the installed service without needing the daemon.",
+					"statement": "`umx daemon install` sets the daemon up as a per-user service (a launchd agent on macOS, a systemd user unit on Linux, the HKCU Run key on Windows, which does not restart it after a crash) that starts at login, restarts after a crash, keeps logs in `$UMX_HOME`, and is upgraded by `just dev` and by reinstalling umx; `umx daemon uninstall` removes it. Running the daemon by hand (`umx daemon start`) still works, and starting a second one still refuses with daemon_already_running. `umx daemon restart` restarts a running daemon and never starts one from nothing: it waits for queued writes, then restarts through the service manager when the installed service runs that daemon, else in place with the same pid and flags. `umx daemon service` reports the installed service without needing the daemon.",
 					"actor": "a-operator",
 					"priority": "must",
 					"state": "shipped",
@@ -1997,6 +1997,11 @@
 					"date": "2026-11-19",
 					"by": "project manager",
 					"change": "req-91 rewritten: any caller lowers a graph's settings in one call, warned and recorded; a pulled or edited lower graph file still waits for a caller to confirm it."
+				},
+				{
+					"date": "2026-12-02",
+					"by": "coder, prime ruling (native Windows build)",
+					"change": "n-13 reworded: native Windows (x64 and Arm64) ships, replacing the Windows non-goal and D76b's WSL-only Windows; req-86 names the HKCU Run key as the Windows service, with no crash restart."
 				}
 			]
 		}

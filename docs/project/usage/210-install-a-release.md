@@ -2,7 +2,8 @@
 id: 210
 title: To install umx, run the release install line from docs/install.md, then run what it prints
 route: start
-status: current
+status: superseded
+superseded_by: 237
 source: D76, D76a Q10, Q13 and D76b (2026-11-17), workstream 012 s11, s13 and s14
 reqs: [req-70, req-85, req-86]
 supersedes: none

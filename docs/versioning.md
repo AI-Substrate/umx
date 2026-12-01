@@ -71,15 +71,16 @@ The configuration is `release-please-config.json` (the `simple` strategy with th
 
 ## Releases
 
-`.github/workflows/release.yml` runs on every push to main. It always builds `umx` for the three release targets,
-each on a GitHub-hosted runner of its own architecture, never emulated or cross built, Linux on Ubuntu 22.04. Each
+`.github/workflows/release.yml` runs on every push to main. It always builds `umx` for the five release targets,
+each on a GitHub-hosted runner of its own architecture, never emulated or cross built, Linux on Ubuntu 22.04 and
+Windows on `windows-2025` (x64) and `windows-11-arm` (Arm64), with MSVC. Each
 build runs the binary once (version and commit, daemon start and stop, a graph write and read, a docs topic) and
 packages it. A manual run (`gh workflow run release.yml`) builds the same way and never publishes.
 
 When the push is a merged release PR, the same run publishes:
 
 1. release-please tags the commit and makes the release as a draft, so nobody sees it before its files are there.
-2. The three builds use that tagged commit.
+2. The five builds use that tagged commit.
 3. `publish` checks each archive against the sha256 its build recorded and writes `SHA256SUMS`. It attests every
    archive and `SHA256SUMS` (GitHub build provenance), uploads them to the draft, downloads them back and checks
    them, and only then publishes the release as latest.
@@ -94,10 +95,13 @@ Each release holds these files. The names carry no version, so `releases/latest/
 | `umx-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
 | `umx-x86_64-unknown-linux-gnu.tar.gz` | Linux x86-64 (glibc 2.35 or later) |
 | `umx-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64 (glibc 2.35 or later) |
-| `install.sh`, `install.ps1` | the install scripts: `install.ps1` runs `install.sh` inside WSL 2 on Windows |
+| `umx-x86_64-pc-windows-msvc.zip` | Windows x64 (Windows 10 or 11) |
+| `umx-aarch64-pc-windows-msvc.zip` | Windows on Arm64 |
+| `install.sh`, `install.ps1` | the install scripts: `install.ps1` installs the Windows zip, or with `-Wsl` runs `install.sh` inside WSL 2 |
 | `SHA256SUMS` | the sha256 of every other file, in `sha256sum` format |
 
-Each archive holds one folder, `umx-<target>/`, with `umx`, `LICENSE` and `THIRD_PARTY_NOTICES`. The binaries are not
+Each archive holds one folder, `umx-<target>/`, with `umx` (`umx.exe` in a Windows zip), `LICENSE` and
+`THIRD_PARTY_NOTICES`. The binaries are not
 signed.
 
 To check a download (on Linux, `sha256sum -c` in place of `shasum -a 256 -c`):
