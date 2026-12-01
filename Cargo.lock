@@ -902,6 +902,7 @@ dependencies = [
  "serde_json",
  "umx-contracts",
  "umx-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

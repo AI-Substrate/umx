@@ -41,6 +41,10 @@ pub fn ls_c3_an_untrusted_file_is_neither_read_nor_written<P: LocalState, G>(
     spoil: impl Fn(&P),
     _remove: impl Fn(&P),
 ) {
+    // Unix only: no file of umx's is untrusted on Windows, where files inherit the profile's ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, _guard) = factory();
     port.write(b"kept\n").unwrap();
     spoil(&port);

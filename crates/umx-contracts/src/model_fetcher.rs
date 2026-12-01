@@ -3,7 +3,6 @@
 //! the pinned size, and a redirect to a host off the allow-list. The real adapter serves them from a stub HTTP server
 //! on 127.0.0.1, never the network.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use umx_core::ports::{FetchError, FileFetched, ModelFetcher, ModelFileSpec, ModelSource};
 
@@ -109,8 +108,14 @@ fn left<W: FetchWorld>(w: &W, case: Case) -> Vec<String> {
     }
 }
 
+/// A path's permission bits. On Windows umx's files inherit the profile's ACL (no mode bits), so it reads as
+/// owner-only: 0700 for a folder, 0600 for a file.
 fn mode(path: &Path) -> u32 {
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    let meta = std::fs::metadata(path).unwrap();
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+    #[cfg(windows)]
+    if meta.is_dir() { 0o700 } else { 0o600 }
 }
 
 pub fn mf_c1_fetch_keeps_each_verified_file_0600_in_a_0700_folder<W: FetchWorld>(
@@ -234,27 +239,34 @@ pub fn mf_c7_an_unsafe_file_name_is_refused_before_any_path<W: FetchWorld>(
 }
 
 pub fn mf_c8_a_symlink_at_the_final_name_is_never_trusted<W: FetchWorld>(factory: impl Fn() -> W) {
-    let w = factory();
-    // A file with the right bytes elsewhere, and a symlink to it at the final name.
-    let folder = source(Case::Good).folder(w.models());
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let elsewhere = Path::new(w.models()).join("elsewhere.gguf");
-    std::fs::write(&elsewhere, good_bytes()).unwrap();
-    let file = Path::new(&folder).join(FILE);
-    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
-    let got = fetch(&w, Case::Good).expect("fetch");
-    assert!(got[0].downloaded, "a symlink is not a present file");
-    let meta = std::fs::symlink_metadata(&file).unwrap();
-    assert!(
-        meta.file_type().is_file(),
-        "the final name is a regular file now"
-    );
-    assert_eq!(
-        std::fs::read(&elsewhere).unwrap(),
-        good_bytes(),
-        "the link's target is untouched"
-    );
+    // Unix only: making a symlink on Windows needs Developer Mode or admin.
+    #[cfg(windows)]
+    let _ = factory;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let w = factory();
+        // A file with the right bytes elsewhere, and a symlink to it at the final name.
+        let folder = source(Case::Good).folder(w.models());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = Path::new(w.models()).join("elsewhere.gguf");
+        std::fs::write(&elsewhere, good_bytes()).unwrap();
+        let file = Path::new(&folder).join(FILE);
+        std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+        let got = fetch(&w, Case::Good).expect("fetch");
+        assert!(got[0].downloaded, "a symlink is not a present file");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(
+            meta.file_type().is_file(),
+            "the final name is a regular file now"
+        );
+        assert_eq!(
+            std::fs::read(&elsewhere).unwrap(),
+            good_bytes(),
+            "the link's target is untouched"
+        );
+    }
 }
 
 /// `model_fetcher_contract!(factory; mf_c1_<what>(), ...)` with `factory: Fn() -> impl FetchWorld`, each clause
