@@ -72,11 +72,11 @@ jobs:
           # Windows: arch is the OS's own answer and file the PE header's machine field (x64 8664, Arm64 aa64).
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-            arch: X64
+            arch: AMD64
             file: "8664"
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            arch: Arm64
+            arch: ARM64
             file: aa64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -95,7 +95,7 @@ jobs:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
           if [[ "$TARGET" == *-windows-msvc ]]; then
-            actual="$(powershell.exe -NoProfile -Command '[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture' | tr -d '\r')"
+            actual="$(powershell.exe -NoProfile -Command '(Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").PROCESSOR_ARCHITECTURE' | tr -d '\r')"
           else
             actual="$(uname -m)"
           fi
@@ -106,9 +106,12 @@ jobs:
           ref: ${{ env.SHA }}
           persist-credentials: false
       # rust-toolchain.toml's compiler, whose host must be this leg's target: a native build, not a cross build (Q4).
+      # On Windows, git allows long paths first: llama.cpp's submodule holds paths over the 260-character limit, which
+      # cargo's git checkout refuses otherwise.
       - name: Rust toolchain
         run: |
           [ "$(git rev-parse HEAD)" = "$SHA" ]
+          if [[ "$TARGET" == *-windows-msvc ]]; then git config --global core.longpaths true; fi
           rustup toolchain install
           rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
           rustc -vV

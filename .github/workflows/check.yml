@@ -141,21 +141,22 @@ jobs:
         include:
           - os: windows-2025
             leg: windows-x64
-            arch: X64
+            arch: AMD64
             target: x86_64-pc-windows-msvc
           - os: windows-11-arm
             leg: windows-arm64
-            arch: Arm64
+            arch: ARM64
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     steps:
-      # Git Bash may itself be an x64 build under emulation, so the OS is asked, not uname.
+      # Git Bash may itself be an x64 build under emulation, which also changes what .NET reports, so the machine's own
+      # PROCESSOR_ARCHITECTURE is read from the registry, not uname.
       - name: Architecture
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
-          actual="$(powershell.exe -NoProfile -Command '[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture' | tr -d '\r')"
+          actual="$(powershell.exe -NoProfile -Command '(Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").PROCESSOR_ARCHITECTURE' | tr -d '\r')"
           echo "OS architecture: $actual (expected $EXPECTED_ARCH)"
           [ "$actual" = "$EXPECTED_ARCH" ]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,7 +166,10 @@ jobs:
       - name: Rust toolchain
         env:
           TARGET: ${{ matrix.target }}
+        # llama.cpp's submodule holds paths over Windows' 260-character limit, which cargo's git checkout refuses
+        # unless git allows long paths.
         run: |
+          git config --global core.longpaths true
           rustup toolchain install
           rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
           rustc -vV

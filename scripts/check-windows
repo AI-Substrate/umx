@@ -4,7 +4,8 @@
 # self-tests, fmt and the seed checks are the same on every platform and run on the Linux and macOS legs. Then the
 # native install.ps1 against a release folder made from this build (scripts/install-ps1-native-test).
 # .github/workflows/check.yml runs it on its Windows legs; on a Windows machine with Rust, MSVC, cmake and LLVM, run
-# it from the repository root.
+# it from the repository root, after `git config --global core.longpaths true` (llama.cpp's submodule holds paths over
+# 260 characters).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
