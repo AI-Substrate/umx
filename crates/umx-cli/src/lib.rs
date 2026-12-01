@@ -1,9 +1,10 @@
-//! umx-cli: the CLI client (blueprint 001, c-cli). It depends only on umx-protocol (r-cli-is-a-client).
+//! umx-cli: the CLI client (blueprint 001, c-cli). It depends only on umx-protocol and umx-conn (r-cli-is-a-client).
 //! Every command goes through the daemon except `umx version`, `umx agents-start-here`, `umx docs list|get`,
 //! `umx daemon start|status` and `umx doctor`, which also work with the daemon down (ruling 2026-11-09 under
 //! D13). `daemon start` and `doctor` run in the binary (crates/umx), which hands them to umx-daemon.
 //! Graph, node, edge and ontology commands are parsed here into typed operations; the daemon never parses
-//! argv.
+//! argv. It reaches the daemon through umx-conn, the one connection seam (a Unix socket, or an owner-only named
+//! pipe on Windows).
 
 mod batch;
 mod docs;
@@ -16,9 +17,10 @@ pub use human::PLAIN_KEYS as HUMAN_PLAIN_KEYS;
 
 use std::io::{IsTerminal, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use umx_conn::Stream;
 
 use umx_protocol::{
     ActorClaim, Build, Code, Envelope, Fill, Issue, MAX_REPLY, Op, Request, command_label, json,
@@ -601,11 +603,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 fn call_with(socket: &Path, request: &Request, limits: ReplyLimits) -> Result<Envelope, Issue> {
     let not_running =
         || Issue::new(Code::DaemonNotRunning).with_subject(socket.display().to_string());
-    // std has no connect timeout for a Unix socket, and a connect can block on a full backlog (Linux).
+    // std has no connect timeout for a Unix socket, and a connect can block on a full backlog (Linux) or every pipe
+    // instance being busy (Windows).
     let (tx, rx) = std::sync::mpsc::channel();
     let path = socket.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send(UnixStream::connect(path));
+        let _ = tx.send(Stream::connect(&path));
     });
     let left = |most: Duration| {
         limits.end.map_or(most, |end| {
@@ -643,14 +646,14 @@ fn call_with(socket: &Path, request: &Request, limits: ReplyLimits) -> Result<En
 /// and `running_pid`, F62); change one, look at the other two.
 const READ_SLICE: Duration = Duration::from_millis(250);
 
-/// A socket read that can be given a timeout: a UnixStream, or a stand-in in tests.
+/// A socket read that can be given a timeout: a umx-conn Stream, or a stand-in in tests.
 trait TimedRead: Read {
     /// Sets the read timeout; macOS refuses it (EINVAL) once the peer has closed both ways, when nothing more can
     /// arrive and the read returns at once, so a failure is not an error.
     fn arm(&mut self, wait: Duration);
 }
 
-impl TimedRead for UnixStream {
+impl TimedRead for Stream {
     fn arm(&mut self, wait: Duration) {
         let _ = self.set_read_timeout(Some(wait));
     }
@@ -755,7 +758,7 @@ pub fn emit(env: &Envelope, output: Output) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
+    use umx_conn::Listener;
 
     #[test]
     fn rule_set_payload_copies_file_bytes_and_refuses_non_utf8() {
@@ -848,11 +851,11 @@ mod tests {
     }
 
     /// A stand-in daemon on a fresh socket: it reads one request, then does `reply` with the stream.
-    fn peer(name: &str, reply: impl FnOnce(UnixStream) + Send + 'static) -> PathBuf {
+    fn peer(name: &str, reply: impl FnOnce(Stream) + Send + 'static) -> PathBuf {
         let socket = fresh_socket(name);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = Listener::bind(&socket).unwrap();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = listener.accept().unwrap();
             let mut request = Vec::new();
             let _ = stream.read_to_end(&mut request);
             reply(stream);
@@ -861,11 +864,11 @@ mod tests {
     }
 
     /// A stand-in daemon that answers with `reply` as soon as it accepts, reading nothing.
-    fn peer_unread(name: &str, reply: impl FnOnce(UnixStream) + Send + 'static) -> PathBuf {
+    fn peer_unread(name: &str, reply: impl FnOnce(Stream) + Send + 'static) -> PathBuf {
         let socket = fresh_socket(name);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = Listener::bind(&socket).unwrap();
         std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = listener.accept().unwrap();
             reply(stream);
         });
         socket
@@ -1106,7 +1109,7 @@ mod tests {
     /// then resets the stream after the reply instead of ending it, every time: no thread, no timing.
     #[test]
     fn a_reply_from_a_daemon_that_never_read_the_request_is_kept() {
-        let (mut client, mut daemon) = UnixStream::pair().unwrap();
+        let (mut client, mut daemon) = Stream::pair().unwrap();
         client.write_all(b"request").unwrap();
         daemon.write_all(b"{}").unwrap();
         drop(daemon);

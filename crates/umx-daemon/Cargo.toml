@@ -10,6 +10,7 @@ umx-compose.workspace = true
 umx-services.workspace = true
 umx-core.workspace = true
 umx-protocol.workspace = true
+umx-conn.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]

@@ -18,19 +18,25 @@ pub fn finish_tools(by: std::time::Instant) -> bool {
     tool::finish_tools(by)
 }
 
-use std::fs::File;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
-
 /// This process's effective uid. std has no geteuid, but a new socket is owned by the effective uid that made it
 /// (Linux sockfs and macOS both report it from fstat).
+#[cfg(unix)]
 pub fn effective_uid() -> Option<u32> {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
     let (socket, _peer) = UnixStream::pair().ok()?;
     File::from(OwnedFd::from(socket))
         .metadata()
         .ok()
         .map(|m| m.uid())
+}
+
+/// Windows has no uid: the trust boundary is the user account, enforced on the pipes (umx-conn).
+#[cfg(windows)]
+pub fn effective_uid() -> Option<u32> {
+    None
 }
 
 use std::sync::Mutex;

@@ -1076,6 +1076,8 @@ fn a_cross_graph_edge_is_a_change_only_for_the_graph_it_is_written_in() {
     let _ = fs::remove_dir_all(root);
 }
 
+// Unix only: it makes the write fail with a read-only folder mode, which Windows folders do not honour.
+#[cfg(unix)]
 #[test]
 fn a_failed_write_gives_no_change_and_keeps_the_revision() {
     use std::os::unix::fs::PermissionsExt;

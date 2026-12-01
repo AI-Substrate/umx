@@ -15,19 +15,29 @@
 //! stdout line, `{"code":"armed"}` or `{"code":"tab"}`. A detached `umx ui` is started in a session of its own with
 //! stdio on /dev/null and reports one line on a socket in the run folder ([`SystemUiHost::with_run_dir`]), named in
 //! its argv after [`REPORT_FLAG`]. Process start times and command lines come from ps, by absolute path.
+//!
+//! Windows: the server runs in a job object that kills every process in it when the host lets go (the lifeline's
+//! backstop; Windows has no process groups); a detached `umx ui` is a DETACHED_PROCESS in a new process group; its
+//! report socket is an owner-only named pipe (umx-conn); the browser opens a redirect page through explorer.exe;
+//! start times and command lines come from the process itself (creation time, the PEB's command line); `signal`
+//! terminates the one process; random bytes come from BCryptGenRandom.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use umx_conn::{Listener, Stream};
 use umx_core::ports::ui_host::{CODE_BYTES, REPORT_FLAG, base64url, code_ok, url_ok};
 use umx_core::ports::{
     UiCodeUse, UiDetached, UiEnd, UiError, UiHost, UiLaunch, UiProcess, UiServed,
@@ -116,13 +126,21 @@ impl SystemUiHost {
         self
     }
 
+    #[cfg(unix)]
     fn owner_only(&self, dir: &Path) -> bool {
         fs::symlink_metadata(dir).is_ok_and(|m| {
             m.is_dir() && m.mode() & 0o077 == 0 && self.uid.is_none_or(|u| m.uid() == u)
         })
     }
 
+    /// Windows: umx's folders inherit the user profile's ACL; a plain folder (not a link) is enough.
+    #[cfg(windows)]
+    fn owner_only(&self, dir: &Path) -> bool {
+        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+    }
+
     /// One `ps -o <field>=` value for `pid`, or None when ps finds no such process.
+    #[cfg(unix)]
     fn ps_field(&self, pid: u32, field: &str) -> Option<String> {
         let out = Command::new(&self.ps)
             .args(["-ww", "-o", &format!("{field}="), "-p", &pid.to_string()])
@@ -152,7 +170,11 @@ impl SystemUiHost {
     fn open_page(&self, program: &Path, dir: &Path, url: &str) -> Result<(), UiError> {
         let failed = |m: &str| UiError::Open(m.to_string());
         let meta = fs::symlink_metadata(dir).map_err(|_| failed("the run folder is missing"))?;
-        if !meta.is_dir() || meta.mode() & 0o077 != 0 || Some(meta.uid()) != self.uid {
+        #[cfg(unix)]
+        let ours = meta.is_dir() && meta.mode() & 0o077 == 0 && Some(meta.uid()) == self.uid;
+        #[cfg(windows)]
+        let ours = meta.is_dir();
+        if !ours {
             return Err(failed(
                 "the run folder is not an owner-only folder of this user",
             ));
@@ -160,18 +182,17 @@ impl SystemUiHost {
         sweep_pages(dir, PAGE_LIFE);
         let name = format!("{PAGE_PREFIX}{}.html", random_name()?);
         let page = dir.join(name);
-        // create_new is O_CREAT|O_EXCL, which never follows a symlink at the name.
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&page)
-            .map_err(|e| {
-                UiError::Open(format!(
-                    "the redirect page could not be written ({:?})",
-                    e.kind()
-                ))
-            })?;
+        // create_new is O_CREAT|O_EXCL (CREATE_NEW on Windows), which never follows a symlink at the name.
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        open.mode(0o600);
+        let mut file = open.open(&page).map_err(|e| {
+            UiError::Open(format!(
+                "the redirect page could not be written ({:?})",
+                e.kind()
+            ))
+        })?;
         file.write_all(redirect_page(url).as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|_| failed("the redirect page could not be written"))?;
@@ -244,11 +265,20 @@ fn sweep_pages(dir: &Path, age: Duration) {
     }
 }
 
+#[cfg(unix)]
 fn random_bytes<const N: usize>() -> Result<[u8; N], UiError> {
     let mut bytes = [0u8; N];
     fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .map_err(|e| UiError::Code(format!("/dev/urandom ({:?})", e.kind())))?;
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn random_bytes<const N: usize>() -> Result<[u8; N], UiError> {
+    let mut bytes = [0u8; N];
+    win::random(&mut bytes)
+        .map_err(|e| UiError::Code(format!("BCryptGenRandom ({:?})", e.kind())))?;
     Ok(bytes)
 }
 
@@ -359,7 +389,11 @@ struct SystemUiServer {
     child: Child,
     /// The lifeline: dropped to tell the server to stop.
     stdin: Option<ChildStdin>,
+    #[cfg_attr(windows, allow(dead_code))]
     kill: PathBuf,
+    /// Windows: the job the server and its children run in; closing it kills them all.
+    #[cfg(windows)]
+    job: Option<win::Job>,
     done: bool,
     /// What the server says after its ready line: answers to launch codes.
     heard: Option<mpsc::Receiver<Said>>,
@@ -368,6 +402,14 @@ struct SystemUiServer {
 impl SystemUiServer {
     /// Signals the whole group. Only while the leader is not yet reaped (its pid, which is the group id, cannot be
     /// reused before that), or right after reaping it.
+    #[cfg(windows)]
+    fn kill_group(&self) {
+        if let Some(job) = &self.job {
+            job.kill();
+        }
+    }
+
+    #[cfg(unix)]
     fn kill_group(&self) {
         let group = format!("-{}", self.child.id());
         let _ = Command::new(&self.kill)
@@ -446,17 +488,26 @@ impl UiHost for SystemUiHost {
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .process_group(0);
+            .stderr(Stdio::inherit());
+        #[cfg(unix)]
+        command.process_group(0);
+        // Its own process group, so the terminal's Ctrl-C reaches umx only.
+        #[cfg(windows)]
+        command.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
         let mut child = spawn_retrying(&mut command).map_err(|e| match e.kind() {
             ErrorKind::NotFound => UiError::Start(format!("{} not found", launch.node)),
             k => UiError::Start(format!("{} could not start ({k:?})", launch.node)),
         })?;
+        // Before anything else can start in it: a child node starts later is in the job too.
+        #[cfg(windows)]
+        let job = win::Job::holding(&child).ok();
         let stdout = child.stdout.take().expect("stdout is piped");
         let mut server = SystemUiServer {
             stdin: child.stdin.take(),
             child,
             kill: self.kill.clone(),
+            #[cfg(windows)]
+            job,
             done: false,
             heard: None,
         };
@@ -576,14 +627,15 @@ impl UiHost for SystemUiHost {
         let name = random_bytes::<4>()
             .map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())
             .map_err(|_| start("no random name could be made"))?;
-        // Short: a Unix socket path is at most 104 bytes on macOS, and this one sits beside the daemon's.
+        // Short: a Unix socket path is at most 104 bytes on macOS, and this one sits beside the daemon's. On Windows
+        // the path only names an owner-only pipe (umx-conn).
         let socket = dir.join(format!("ui-{name}.sock"));
-        if socket.as_os_str().len() >= 104 {
+        if cfg!(unix) && socket.as_os_str().len() >= 104 {
             return Err(start(
                 "the run folder's path is too long for a socket; set UMX_HOME to a shorter path",
             ));
         }
-        let listener = UnixListener::bind(&socket)
+        let listener = Listener::bind(&socket)
             .map_err(|e| UiError::Start(format!("the report socket ({:?})", e.kind())))?;
         let _gone = Removed(socket.clone());
         listener
@@ -598,6 +650,7 @@ impl UiHost for SystemUiHost {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // SAFETY: setsid takes no arguments and is async-signal-safe, as pre_exec requires.
+        #[cfg(unix)]
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -606,6 +659,9 @@ impl UiHost for SystemUiHost {
                 Ok(())
             });
         }
+        // No console and a process group of its own: closing this terminal or its Ctrl-C does not reach it.
+        #[cfg(windows)]
+        command.creation_flags(win::DETACHED_PROCESS | win::CREATE_NEW_PROCESS_GROUP);
         let mut child = spawn_retrying(&mut command).map_err(|e| match e.kind() {
             ErrorKind::NotFound => UiError::Start(format!("{exe} not found")),
             k => UiError::Start(format!("{exe} could not start ({k:?})")),
@@ -613,7 +669,7 @@ impl UiHost for SystemUiHost {
         let deadline = Instant::now() + Duration::from_millis(ready_ms);
         loop {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok(stream) => {
                     let said = read_report(stream)
                         .map_err(|e| UiError::Start(format!("the report ({:?})", e.kind())))?;
                     // Never waited for: it runs on in its own session.
@@ -644,7 +700,7 @@ impl UiHost for SystemUiHost {
 
     fn report(&self, to: &str, line: &[u8]) -> Result<(), UiError> {
         let failed = |e: std::io::Error| UiError::Start(format!("the report ({:?})", e.kind()));
-        let mut stream = UnixStream::connect(to).map_err(failed)?;
+        let mut stream = Stream::connect(Path::new(to)).map_err(failed)?;
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .map_err(failed)?;
@@ -652,6 +708,7 @@ impl UiHost for SystemUiHost {
         stream.shutdown(std::net::Shutdown::Write).map_err(failed)
     }
 
+    #[cfg(unix)]
     fn process(&self, pid: u32) -> Option<UiProcess> {
         Some(UiProcess {
             started: self.ps_field(pid, "lstart")?,
@@ -659,6 +716,20 @@ impl UiHost for SystemUiHost {
         })
     }
 
+    #[cfg(windows)]
+    fn process(&self, pid: u32) -> Option<UiProcess> {
+        win::process(pid)
+    }
+
+    #[cfg(windows)]
+    fn signal(&self, pid: u32) -> Result<(), UiError> {
+        if pid == 0 || pid == std::process::id() {
+            return Err(UiError::Start(format!("pid {pid} is not one umx signals")));
+        }
+        win::terminate(pid).map_err(|e| UiError::Start(format!("pid {pid} ({:?})", e.kind())))
+    }
+
+    #[cfg(unix)]
     fn signal(&self, pid: u32) -> Result<(), UiError> {
         let target = libc::pid_t::try_from(pid)
             .ok()
@@ -694,7 +765,6 @@ impl UiHost for SystemUiHost {
     }
 
     fn own_view(&self) -> Result<bool, UiError> {
-        use std::os::fd::AsRawFd;
         let start = |m: &str| UiError::Start(m.to_string());
         let mut view = self.view.lock().unwrap_or_else(|e| e.into_inner());
         if view.is_some() {
@@ -709,32 +779,40 @@ impl UiHost for SystemUiHost {
                 "the run folder is not an owner-only folder of this user",
             ));
         }
-        // Never through a symlink; std opens it close-on-exec, so no process this one starts holds the lock.
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+        // Never through a symlink; std opens it close-on-exec (not inheritable on Windows), so no process this one
+        // starts holds the lock.
+        let mut open = fs::OpenOptions::new();
+        open.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        open.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        #[cfg(windows)]
+        if fs::symlink_metadata(dir.join("ui.lock")).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(start(
+                "ui.lock is not an owner-only file of this user (remove it)",
+            ));
+        }
+        let file = open
             .open(dir.join("ui.lock"))
             .map_err(|e| UiError::Start(format!("ui.lock ({:?})", e.kind())))?;
+        #[cfg(unix)]
         let ours = file.metadata().is_ok_and(|m| {
             m.is_file() && m.mode() & 0o077 == 0 && self.uid.is_none_or(|u| m.uid() == u)
         });
+        #[cfg(windows)]
+        let ours = file.metadata().is_ok_and(|m| m.is_file());
         if !ours {
             return Err(start(
                 "ui.lock is not an owner-only file of this user (remove it)",
             ));
         }
-        // SAFETY: flock takes the open fd and plain flags; the fd lives as long as `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            *view = Some(file);
-            return Ok(true);
-        }
-        match std::io::Error::last_os_error().raw_os_error() {
-            Some(libc::EWOULDBLOCK) => Ok(false),
-            _ => Err(start("ui.lock could not be locked")),
+        // std's lock is flock on Unix (as before) and LockFileEx on Windows; it lasts as long as `file`.
+        match file.try_lock() {
+            Ok(()) => {
+                *view = Some(file);
+                Ok(true)
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(false),
+            Err(fs::TryLockError::Error(_)) => Err(start("ui.lock could not be locked")),
         }
     }
 
@@ -779,7 +857,7 @@ impl Drop for Removed {
 }
 
 /// The detached child's one line, read to its end (at most [`REPORT_MAX`] bytes, 5 s).
-fn read_report(stream: UnixStream) -> std::io::Result<Vec<u8>> {
+fn read_report(stream: Stream) -> std::io::Result<Vec<u8>> {
     stream.set_nonblocking(false)?;
     // macOS refuses the option (EINVAL) once the child has closed its end; its line is then already all here.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -791,7 +869,227 @@ fn read_report(stream: UnixStream) -> std::io::Result<Vec<u8>> {
     Ok(said)
 }
 
-#[cfg(test)]
+/// Windows calls for the view host, each in a small wrapper.
+#[cfg(windows)]
+mod win {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::{null, null_mut};
+
+    use umx_core::ports::UiProcess;
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess,
+    };
+
+    pub(super) const DETACHED_PROCESS: u32 = 0x0000_0008;
+    pub(super) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: an owned handle, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn open(pid: u32, access: u32) -> io::Result<Handle> {
+        // SAFETY: plain arguments; the handle is closed by `Handle`.
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        if h.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Handle(h))
+        }
+    }
+
+    pub(super) fn random(bytes: &mut [u8]) -> io::Result<()> {
+        let len = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: the system RNG writes `len` bytes into `bytes`.
+        let status = unsafe {
+            BCryptGenRandom(
+                null_mut(),
+                bytes.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("NTSTATUS {status:#x}")))
+        }
+    }
+
+    pub(super) fn terminate(pid: u32) -> io::Result<()> {
+        let h = open(pid, PROCESS_TERMINATE)?;
+        // SAFETY: a handle opened with PROCESS_TERMINATE.
+        if unsafe { TerminateProcess(h.0, 1) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// When `pid` started (its creation time, 100 ns since 1601) and its command line, with the program shown as its
+    /// file name only, so a path with spaces in it reads as one word.
+    pub(super) fn process(pid: u32) -> Option<UiProcess> {
+        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: four FILETIMEs to fill, from a handle with query rights.
+        if unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        let mut image = vec![0u16; 32_768];
+        let mut len = image.len() as u32;
+        // SAFETY: `image` holds `len` wide characters.
+        if unsafe { QueryFullProcessImageNameW(h.0, 0, image.as_mut_ptr(), &mut len) } == 0 {
+            return None;
+        }
+        let image = String::from_utf16_lossy(&image[..len as usize]);
+        let program = image
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&image)
+            .to_string();
+        let line = command_line(&h)?;
+        let rest = after_program(&line);
+        Some(UiProcess {
+            started: started.to_string(),
+            argv: if rest.is_empty() {
+                program
+            } else {
+                format!("{program} {rest}")
+            },
+        })
+    }
+
+    fn command_line(h: &Handle) -> Option<String> {
+        let mut len = 0u32;
+        // SAFETY: asks for the size only.
+        unsafe {
+            NtQueryInformationProcess(h.0, ProcessCommandLineInformation, null_mut(), 0, &mut len)
+        };
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `buf` holds `len` bytes, 8-aligned for the UNICODE_STRING the call writes first.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                h.0,
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        // SAFETY: the call wrote a UNICODE_STRING whose buffer lies inside `buf`.
+        let text = unsafe {
+            let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
+            std::slice::from_raw_parts(s.Buffer, usize::from(s.Length) / 2)
+        };
+        Some(String::from_utf16_lossy(text))
+    }
+
+    /// The command line after its first word (quoted or not), trimmed.
+    pub(super) fn after_program(line: &str) -> &str {
+        let line = line.trim_start();
+        let rest = match line.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').map_or("", |(_, rest)| rest),
+            None => line
+                .split_once(char::is_whitespace)
+                .map_or("", |(_, rest)| rest),
+        };
+        rest.trim()
+    }
+
+    /// A job object that kills every process in it when it is closed.
+    pub(super) struct Job(Handle);
+
+    // SAFETY: a kernel handle may be used and closed from any thread.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        pub(super) fn holding(child: &Child) -> io::Result<Job> {
+            // SAFETY: an unnamed job with default security; closed by `Handle`.
+            let h = unsafe { CreateJobObjectW(null(), null()) };
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = Job(Handle(h));
+            // SAFETY: plain data; zero is the documented empty limit set.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: the struct and its size, for this class.
+            let set = unsafe {
+                SetInformationJobObject(
+                    job.0.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            // SAFETY: the child's process handle, valid while `child` lives.
+            if set == 0 || unsafe { AssignProcessToJobObject(job.0.0, child.as_raw_handle()) } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        pub(super) fn kill(&self) {
+            // SAFETY: a job handle this host owns.
+            unsafe { TerminateJobObject(self.0.0, 1) };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_program_word_is_dropped_quoted_or_not() {
+            assert_eq!(
+                super::after_program(r#""C:\Users\Jo K\umx.exe" ui --detach"#),
+                "ui --detach"
+            );
+            assert_eq!(super::after_program(r"umx.exe ui"), "ui");
+            assert_eq!(super::after_program(r"umx.exe"), "");
+        }
+
+        #[test]
+        fn this_process_reads_back_with_a_start_time() {
+            let me = super::process(std::process::id()).expect("this process");
+            assert!(me.started.parse::<u64>().is_ok_and(|t| t > 0), "{me:?}");
+            assert!(me.argv.to_lowercase().contains(".exe"), "{me:?}");
+        }
+    }
+}
+
+// Unix only: the stage runs a /bin/sh stand-in for serve.mjs and checks process groups with /bin/kill. On Windows the
+// report pipe is proven by umx-conn's tests and the view by the VM proof.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
