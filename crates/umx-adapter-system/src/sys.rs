@@ -105,11 +105,10 @@ mod win {
     use std::io::{self, Read};
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
-    use std::path::PathBuf;
     use std::process::{Child, ChildStdout, Command};
     use std::sync::{Mutex, mpsc};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, HANDLE, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
@@ -121,9 +120,8 @@ mod win {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetProcessTimes,
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, OpenProcess,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
 
     /// Job access rights (winnt.h; windows-sys does not carry them): add a process, stop them all.
@@ -307,41 +305,6 @@ mod win {
             return Err(io::Error::last_os_error());
         }
         Ok(())
-    }
-
-    /// A process's creation time (100 ns ticks since 1601) and full executable path, or None when there is no
-    /// such process. The pair tells a process from a later one that reused its pid.
-    pub(crate) fn process_identity(pid: u32) -> io::Result<Option<(u64, PathBuf)>> {
-        use std::os::windows::ffi::OsStringExt;
-        // SAFETY: OpenProcess takes no pointers.
-        let process =
-            match Owned::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) {
-                Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-                    return Ok(None);
-                }
-                other => other?,
-            };
-        let zero = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-        // SAFETY: the handle is open; the four FILETIMEs are writable.
-        let ok = unsafe {
-            GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user)
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buf = vec![0u16; 32 * 1024];
-        let mut len = buf.len() as u32;
-        // SAFETY: `buf` holds `len` u16s and the call writes at most that many, setting `len` to what it wrote.
-        if unsafe { QueryFullProcessImageNameW(process.0, 0, buf.as_mut_ptr(), &mut len) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
-        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        Ok(Some((ticks, path)))
     }
 
     /// Fills `buf` from the system's preferred random number generator.
