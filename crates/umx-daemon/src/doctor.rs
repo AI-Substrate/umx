@@ -1194,7 +1194,7 @@ pub(crate) fn ask_by(socket: &Path, request: &Request, deadline: Instant) -> Opt
     let (tx, rx) = std::sync::mpsc::channel();
     let path = socket.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send(UnixStream::connect(path));
+        let _ = tx.send(umx_conn::Stream::connect(&path));
     });
     let mut stream = rx.recv_timeout(left()?).ok()?.ok()?;
     // macOS refuses a socket timeout (EINVAL) once the peer has closed; the read then returns at once, so a failed

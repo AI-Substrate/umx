@@ -1,8 +1,14 @@
-use super::*;
-use std::io::ErrorKind;
+//! The seam's behaviour on every platform; on Windows these run over owner-only named pipes and their chunk framing.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use std::time::Instant;
+use umx_conn::{Listener, Stream};
+#[cfg(windows)]
+use {std::path::Path, umx_conn::endpoint};
 
 /// A fresh, short endpoint path (a Unix socket path is at most 104 bytes on macOS).
 fn fresh(name: &str) -> PathBuf {

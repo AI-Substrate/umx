@@ -130,8 +130,8 @@ pub fn restart(config: &Config, build: &Build) -> Envelope {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
+    use umx_conn::{Listener, Stream};
 
     fn build() -> Build {
         Build {
@@ -142,14 +142,14 @@ mod tests {
     }
 
     /// A config whose socket a stand-in daemon listens on; `answer` handles each connection.
-    fn stand_in(name: &str, answer: fn(UnixStream)) -> Config {
+    fn stand_in(name: &str, answer: fn(Stream)) -> Config {
         let home = PathBuf::from(format!("/tmp/umx-rs-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("run")).unwrap();
         let config = Config::at(home, Some(true));
-        let listener = UnixListener::bind(&config.socket).unwrap();
+        let listener = Listener::bind(&config.socket).unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            while let Ok(stream) = listener.accept() {
                 answer(stream);
             }
         });

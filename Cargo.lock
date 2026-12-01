@@ -930,8 +930,10 @@ version = "0.6.3"
 dependencies = [
  "libc",
  "ulid",
+ "umx-conn",
  "umx-contracts",
  "umx-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -960,6 +962,7 @@ dependencies = [
 name = "umx-cli"
 version = "0.6.3"
 dependencies = [
+ "umx-conn",
  "umx-protocol",
 ]
 
@@ -1017,6 +1020,7 @@ version = "0.6.3"
 dependencies = [
  "serde_json",
  "umx-compose",
+ "umx-conn",
  "umx-core",
  "umx-fakes",
  "umx-protocol",
