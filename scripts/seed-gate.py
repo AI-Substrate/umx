@@ -387,11 +387,13 @@ def line_of(body, start):
 # block scalar, a line must close every quoted scalar and flow collection (`[`, `{`) it opens and close none it did not,
 # since flow content carried onto later lines is text G9 would read as structure (a `- ` line there makes a job's uses:
 # look like a step's); only the text of a plain `key: |` or `key: >` block scalar may run over several lines.
-# The labels G9 accepts, exactly. Adding one is a gate change and needs a security verdict (D76a: no Windows runner;
-# no larger, -intel or core-count runners).
+# The labels G9 accepts, exactly. Adding one is a gate change and needs a security verdict (D76a: no larger, -intel or
+# core-count runners). The two Windows labels build and test the native Windows umx (x64 and Arm64), which replaced
+# D76b's WSL-only Windows; no other Windows label.
 HOSTED_RUNNERS = frozenset({
     "ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-24.04-arm", "ubuntu-22.04-arm",
     "macos-latest", "macos-15", "macos-14",
+    "windows-2025", "windows-11-arm",
 })
 MATRIX_OS = re.compile(r"\$\{\{\s*matrix\.os\s*\}\}")
 YAML_TAIL = r"(?:[ \t]+#.*)?[ \t]*$"  # an optional comment, which YAML starts only after whitespace
@@ -895,7 +897,7 @@ class Gate:
                 self.locate(path, n)
         self.add("workflow-runners", bad == 0, bad,
                  "every runs-on must be one of " + ", ".join(sorted(HOSTED_RUNNERS)) + " (a new label is a gate change "
-                 "and needs a security verdict); remove self-hosted, custom, larger and Windows labels. Write it on one "
+                 "and needs a security verdict); remove self-hosted, custom, larger and other Windows labels. Write it on one "
                  "line, `runs-on: ubuntu-latest`, or as `runs-on: ${{ matrix.os }}` with every os a listed label: "
                  "`os: [ubuntu-latest, macos-latest]`, `- os: ubuntu-latest` in an include, or `os:` over `- ubuntu-latest` "
                  "lines. Refused: runs-on as a block or flow mapping or list (group:, labels:, - x), quoted, escaped or "

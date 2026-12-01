@@ -121,6 +121,8 @@ p_matrix_block() {
 # only the listed hosted labels pass: not a hosted-looking custom label, not a larger runner (B1)
 p_hosted_shape() { printf 'name: x\njobs:\n  a:\n    runs-on: ubuntu-9999\n' >.github/workflows/x.yml; }
 p_larger() { printf 'name: x\njobs:\n  a:\n    runs-on: macos-15-xlarge\n' >.github/workflows/x.yml; }
+# only the two Windows labels the native build uses, not a moving or other Windows label
+p_windows_other() { printf 'name: x\njobs:\n  a:\n    runs-on: windows-latest\n' >.github/workflows/x.yml; }
 # each of these is the only guard for its form (security N1)
 p_escaped_key() { printf 'name: x\njobs:\n  a:\n    %s: my-runner\n' '"runs\u002don"' >.github/workflows/x.yml; }
 p_explicit_key() { printf 'name: x\njobs:\n  a:\n    ? %s\n    : my-runner\n' '"runs\u002don"' >.github/workflows/x.yml; }
@@ -189,6 +191,7 @@ plant "a custom label in a matrix include" workflow-runners p_matrix_include
 plant "a custom label in a block-list matrix os" workflow-runners p_matrix_block
 plant "a hosted-looking custom label" workflow-runners p_hosted_shape
 plant "a larger hosted runner" workflow-runners p_larger
+plant "a Windows label other than windows-2025 and windows-11-arm" workflow-runners p_windows_other
 plant "an escaped runs-on key" workflow-runners p_escaped_key
 plant "an explicit (?) runs-on key" workflow-runners p_explicit_key
 plant "a runs-on value continued on the next line" workflow-runners p_continued
