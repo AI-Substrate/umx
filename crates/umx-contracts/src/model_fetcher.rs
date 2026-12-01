@@ -113,9 +113,10 @@ fn left<W: FetchWorld>(w: &W, case: Case) -> Vec<String> {
 fn mode(path: &Path) -> u32 {
     let meta = std::fs::metadata(path).unwrap();
     #[cfg(unix)]
-    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777;
     #[cfg(windows)]
-    if meta.is_dir() { 0o700 } else { 0o600 }
+    let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+    mode
 }
 
 pub fn mf_c1_fetch_keeps_each_verified_file_0600_in_a_0700_folder<W: FetchWorld>(
