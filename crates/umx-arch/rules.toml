@@ -143,6 +143,9 @@ id = "r-rules-fire"
 # adapter-fs: getuid and statvfs (req-72, ws004 s14). adapter-system: killpg, non-reaping waitid, getpgrp (self-guard)
 # and fcntl F_GETFL/F_SETFL with O_NONBLOCK for bounded owned-tool cleanup (plan 097). Calls stay in small wrappers.
 "libc" = ["umx-adapter-fs", "umx-adapter-system"]
+# Windows only (cfg(windows)): free disk space, no-replace rename, process liveness and job-object kill, and the HKCU Run
+# key for the per-user daemon start. Calls stay in small wrappers, as libc's do.
+"windows-sys" = ["umx-adapter-fs", "umx-adapter-system"]
 # HTTP client: the hosted embedder adapter, sync (architect ruling 2026-11-10: no async runtime, no Azure SDK), and
 # the model fetcher (ws004 s14), its second owner, so the local embedder crate has no network dependency.
 "ureq" = ["umx-adapter-azure-openai", "umx-adapter-model-fetch"]
@@ -206,7 +209,7 @@ external = []
 [[crate]]
 name = "umx-adapter-*"
 workspace = ["umx-core"]
-external = ["notify*", "ulid", "ureq", "llama-cpp-2", "llama-cpp-sys-2", "sha2", "serde", "serde_json", "libc"]
+external = ["notify*", "ulid", "ureq", "llama-cpp-2", "llama-cpp-sys-2", "sha2", "serde", "serde_json", "libc", "windows-sys"]
 
 [[crate]]
 name = "umx-protocol"
