@@ -161,6 +161,10 @@ pub fn cf_f1_flowspace3_reads_and_is_never_written<P: ConfigFiles, G>(
 pub fn cf_f2_a_symlinked_flowspace3_file_is_refused<P: ConfigFiles, G>(
     factory: impl Fn(Fs3) -> (P, G),
 ) {
+    // Unix only: it makes a symlink (needs Developer Mode or admin); Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, _guard) = factory(Fs3::Symlink(b"[embedder]\n"));
     match port.read(&ConfigFile::Flowspace3) {
         Err(ConfigFilesError::Refused { reason, .. }) => {
@@ -187,6 +191,10 @@ pub fn cf_f3_flowspace3_path_names_its_config_toml<P: ConfigFiles, G>(
 pub fn cf_f4_a_flowspace3_file_others_can_write_is_refused<P: ConfigFiles, G>(
     factory: impl Fn(Fs3) -> (P, G),
 ) {
+    // Unix only: it mode bits; Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     for mode in [0o664, 0o646] {
         let (port, _guard) = factory(Fs3::Mode(b"[embedder]\n", mode));
         match port.read(&ConfigFile::Flowspace3) {
@@ -261,6 +269,10 @@ pub fn cf_g2_a_missing_graphfile_reads_none<P: ConfigFiles, G>(
 pub fn cf_g3_a_symlinked_graphfile_is_refused<P: ConfigFiles, G>(
     factory: impl Fn(Gf) -> (P, GraphDir, G),
 ) {
+    // Unix only: it makes a symlink (needs Developer Mode or admin); Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, root, _guard) = factory(Gf::Symlink(b"graphfile = 1\n"));
     let symlink = umx_core::ports::config_files::REFUSED_SYMLINK;
     refused_for(port.read(&graphfile(&root)), symlink, "read");

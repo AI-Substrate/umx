@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use umx_core::local_state::{STATE_DIR, STATE_FILE};
@@ -63,8 +62,9 @@ impl FsLocalState {
     fn folder_checked(&self) -> Result<bool, LocalStateError> {
         match fs::symlink_metadata(&self.folder) {
             Ok(m) => {
-                let trusted =
-                    m.file_type().is_dir() && m.uid() == current_uid() && m.mode() & 0o077 == 0;
+                let trusted = m.file_type().is_dir()
+                    && crate::os::uid(&m) == current_uid()
+                    && crate::os::mode(&m) & 0o077 == 0;
                 if trusted {
                     Ok(true)
                 } else {
@@ -135,6 +135,7 @@ impl LocalState for FsLocalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     pub struct TempHome(pub PathBuf);
@@ -165,7 +166,10 @@ mod tests {
 
     /// Opens the file to group and others, which the trust check refuses.
     fn spoil(port: &FsLocalState) {
+        #[cfg(unix)]
         fs::set_permissions(&port.file, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(windows)]
+        unreachable!("Unix only: ls_c3 skips Windows {}", port.file.display());
     }
 
     fn remove(port: &FsLocalState) {
@@ -202,7 +206,7 @@ mod tests {
     }
 
     fn mode(path: &std::path::Path) -> u32 {
-        fs::symlink_metadata(path).unwrap().mode() & 0o777
+        crate::os::mode(&fs::symlink_metadata(path).unwrap()) & 0o777
     }
 
     #[test]
@@ -217,6 +221,7 @@ mod tests {
         assert_eq!(names, [STATE_FILE], "no temp file left behind");
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_symlink_or_an_open_folder_is_refused_and_left_alone() {
         let (port, home) = local_state();
@@ -267,6 +272,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn scopes_allow_an_absent_file_only_in_the_explicit_instance() {
         let home = temp_home();
