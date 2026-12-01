@@ -1,6 +1,9 @@
 //! End-to-end tests of umx dispatch: daemon lifecycle, the owner-only socket, offline commands, and one
 //! trigger for every catalogue code (req-38, req-40, req-41, req-45, req-06).
 //! `test-driver` injects fixture budgets into the real adapters, without changing the shipped binary's caps.
+//! Unix only for now (prime's ruling on ruling 9): the harness uses /tmp homes, perl setsid, sh stubs and socket
+//! files; tests/windows.rs covers Windows end to end.
+#![cfg(unix)]
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

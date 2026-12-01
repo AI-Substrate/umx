@@ -11,11 +11,9 @@
 //! runs another build. Each fix is printed on stderr before it runs; the checks then run again, so the report shows
 //! what is true after the fixes.
 
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io::Write;
 use std::net::Shutdown;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -26,6 +24,40 @@ use umx_core::ports::ServiceState;
 use umx_services::Services;
 
 use crate::{Config, mode, read_until_end};
+
+/// True if `t` is a Unix socket. Never on Windows, where the daemon listens on a named pipe and no file stands for it.
+fn is_socket(t: &fs::FileType) -> bool {
+    #[cfg(unix)]
+    let socket = std::os::unix::fs::FileTypeExt::is_socket(t);
+    #[cfg(windows)]
+    let socket = {
+        let _ = t;
+        false
+    };
+    socket
+}
+
+/// The owner of `meta`'s file. None on Windows, whose files inherit the profile's ACL (ruling 7), as
+/// [`Config::uid`] is None there, so the two always match.
+fn uid_of(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    let uid = Some(std::os::unix::fs::MetadataExt::uid(meta));
+    #[cfg(windows)]
+    let uid = {
+        let _ = meta;
+        None
+    };
+    uid
+}
+
+/// The permission bits of `meta`'s file; on Windows owner-only (0700 a folder, 0600 a file), per ruling 7.
+fn mode_of(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::MetadataExt::mode(meta);
+    #[cfg(windows)]
+    let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+    mode
+}
 
 /// How long doctor waits for each answer from the daemon.
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,25 +150,38 @@ impl Fix {
                     .map_err(|_| "the service manager failed")?;
                 // Wait for the restarted daemon to answer, so the re-check sees it.
                 let deadline = Instant::now() + ASK_TIMEOUT;
-                while UnixStream::connect(&config.socket).is_err() && Instant::now() < deadline {
+                while umx_conn::Stream::connect(&config.socket).is_err()
+                    && Instant::now() < deadline
+                {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Ok(())
             }
             Fix::RemoveStaleSocket(path) | Fix::Tighten { path, .. } => {
                 let meta = fs::symlink_metadata(path).map_err(|_| "it is gone")?;
-                if meta.file_type().is_symlink() || Some(meta.uid()) != config.uid {
+                if meta.file_type().is_symlink() || uid_of(&meta) != config.uid {
                     return Err("it is a symlink or not yours");
                 }
                 match self {
                     Fix::Tighten { to, .. } => {
                         // Only ever clears bits: never widens what is there now.
-                        let to = meta.mode() & 0o777 & to;
-                        fs::set_permissions(path, Permissions::from_mode(to))
-                            .map_err(|_| "chmod failed")
+                        let to = mode_of(&meta) & 0o777 & to;
+                        #[cfg(unix)]
+                        let tightened = fs::set_permissions(
+                            path,
+                            std::os::unix::fs::PermissionsExt::from_mode(to),
+                        );
+                        // Never offered on Windows, where every mode reads owner-only.
+                        #[cfg(windows)]
+                        let tightened = {
+                            let _ = to;
+                            Ok(())
+                        };
+                        tightened.map_err(|_| "chmod failed")
                     }
                     _ => {
-                        if !meta.file_type().is_socket() || UnixStream::connect(path).is_ok() {
+                        if !is_socket(&meta.file_type()) || umx_conn::Stream::connect(path).is_ok()
+                        {
                             return Err("it is not a stale socket");
                         }
                         fs::remove_file(path).map_err(|_| "remove failed")
@@ -228,7 +273,7 @@ fn checks(config: &Config, build: &Build, skill: Skill<'_>, services: &Services)
     let up = daemon(config, build, service_pid, managed, &mut rows);
     for (path, kind, mask) in run_state(config) {
         // A socket's mode matters only while a daemon serves it; a stale one is reported and removed instead.
-        let socket = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket());
+        let socket = fs::symlink_metadata(&path).is_ok_and(|m| is_socket(&m.file_type()));
         if kind == Kind::Socket && up.is_none() && socket {
             continue;
         }
@@ -557,6 +602,8 @@ fn service_env_rows(
         ));
     }
     let reason = match (&spec.path, signers.first()) {
+        // Windows: the Run key's start inherits the login environment, PATH included (run-key.service-manager).
+        (None, _) if cfg!(windows) => None,
         (None, _) => Some("no PATH, so it finds no programs such as az or azd".to_owned()),
         (Some(path), Some(name)) if !["az", "azd"].iter().any(|p| on_path(p, path)) => {
             Some(format!(
@@ -577,9 +624,23 @@ fn service_env_rows(
 
 /// Whether `program` is an executable file in one of `path`'s folders. Only stats files.
 fn on_path(program: &str, path: &str) -> bool {
-    path.split(':').any(|dir| {
-        fs::metadata(Path::new(dir).join(program))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    std::env::split_paths(path).any(|dir| {
+        #[cfg(unix)]
+        let runnable = |m: &fs::Metadata| {
+            std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0
+        };
+        // Windows: the name chooses what runs (`az` is az.cmd there).
+        #[cfg(windows)]
+        let runnable = |_: &fs::Metadata| true;
+        let names: &[&str] = if cfg!(windows) {
+            &[".exe", ".cmd", ".bat"]
+        } else {
+            &[""]
+        };
+        names.iter().any(|ext| {
+            fs::metadata(dir.join(format!("{program}{ext}")))
+                .is_ok_and(|m| m.is_file() && runnable(&m))
+        })
     })
 }
 
@@ -604,20 +665,26 @@ fn daemon(
         };
         Row::found("daemon", subject.clone(), Issue::new(code))
     };
-    let Ok(meta) = fs::symlink_metadata(socket) else {
-        rows.push(down());
-        return None;
-    };
-    if !meta.file_type().is_socket() {
-        // path_mode reports what is there instead of a socket.
-        rows.push(down());
-        return None;
+    // Windows: a named pipe has no file to look at first; asking is the check.
+    if cfg!(unix) {
+        let Ok(meta) = fs::symlink_metadata(socket) else {
+            rows.push(down());
+            return None;
+        };
+        if !is_socket(&meta.file_type()) {
+            // path_mode reports what is there instead of a socket.
+            rows.push(down());
+            return None;
+        }
     }
     let Some(reply) = ask(
         socket,
         &Request::new("daemon status", Vec::new(), build.clone()),
     ) else {
         rows.push(down());
+        if cfg!(windows) {
+            return None;
+        }
         rows.push(
             Row::found(
                 "socket",
@@ -740,7 +807,7 @@ fn path_mode(path: &Path, kind: Kind, mask: u32, uid: Option<u32>) -> Option<Row
     let right_kind = match kind {
         Kind::Dir => t.is_dir(),
         Kind::File => t.is_file(),
-        Kind::Socket => t.is_socket(),
+        Kind::Socket => is_socket(&t),
     };
     if !right_kind {
         return not_yours(match kind {
@@ -749,10 +816,10 @@ fn path_mode(path: &Path, kind: Kind, mask: u32, uid: Option<u32>) -> Option<Row
             Kind::Socket => "is not a socket",
         });
     }
-    if Some(meta.uid()) != uid {
+    if uid_of(&meta) != uid {
         return not_yours("is owned by another user");
     }
-    let mode = meta.mode() & 0o777;
+    let mode = mode_of(&meta) & 0o777;
     if mode & mask != 0 {
         // 0o755 shows as 755: its octal digits, read as a number.
         let octal = |m: u32| Fill::count(format!("{m:o}").parse().unwrap_or(0));
@@ -1211,6 +1278,10 @@ pub(crate) fn ask_by(socket: &Path, request: &Request, deadline: Instant) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     impl Fix {
         /// A path fix, with a throwaway config and services.
@@ -1229,9 +1300,9 @@ mod tests {
 
     /// A throttled service, or one whose PATH cannot find az or azd for an embedder that signs in with them, is
     /// flagged; one installed as umx installs it now, with a PATH that finds az, is not.
+    #[cfg(unix)] // a launchd/systemd service PATH and an executable bit; Windows inherits the login PATH
     #[test]
     fn a_throttled_service_or_one_without_az_on_its_path_is_flagged() {
-        use std::os::unix::fs::PermissionsExt;
         let bin = temp("service-path");
         let az = bin.join("az");
         fs::write(&az, b"#!/bin/sh\n").unwrap();
@@ -1269,6 +1340,7 @@ mod tests {
         let _ = fs::remove_dir_all(&bin);
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn tighten_only_ever_clears_bits() {
         let dir = temp("tighten");
@@ -1286,6 +1358,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn fixes_refuse_a_symlink() {
         let dir = temp("link");

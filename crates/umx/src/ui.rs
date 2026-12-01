@@ -21,7 +21,6 @@
 //! absolute paths.
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -736,13 +735,21 @@ pub(crate) fn app_dir(config: &Config) -> Result<PathBuf, Issue> {
     })?;
     let trusted = |p: &Path, what: &'static str| -> Result<(), Issue> {
         let m = fs::metadata(p).map_err(|_| refused(&dir, what))?;
-        if config.uid.is_some_and(|uid| m.uid() != uid) {
+        // Windows: no owner or mode bits; the profile's ACL is the boundary (ruling 7), and config.uid is None.
+        #[cfg(unix)]
+        let (owner, mode) = (
+            std::os::unix::fs::MetadataExt::uid(&m),
+            std::os::unix::fs::PermissionsExt::mode(&m.permissions()),
+        );
+        #[cfg(windows)]
+        let (owner, mode) = (0, 0o755);
+        if config.uid.is_some_and(|uid| owner != uid) {
             return Err(refused(
                 &dir,
                 "it or bin/serve.mjs or the build's server.js is owned by another user",
             ));
         }
-        if m.permissions().mode() & 0o022 != 0 {
+        if mode & 0o022 != 0 {
             return Err(refused(
                 &dir,
                 "others can write to it or bin/serve.mjs or the build's server.js (chmod go-w it)",
@@ -765,8 +772,18 @@ pub(crate) fn app_dir(config: &Config) -> Result<PathBuf, Issue> {
 }
 
 fn executable(p: &Path) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    fs::metadata(p).is_ok_and(|m| {
+        #[cfg(unix)]
+        let runnable = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+        // Windows: the name chooses what runs (node.exe).
+        #[cfg(windows)]
+        let runnable = true;
+        m.is_file() && runnable
+    })
 }
+
+/// node's file name: `node.exe` on Windows.
+const NODE: &str = if cfg!(windows) { "node.exe" } else { "node" };
 
 /// node, canonical: `ui.node`, else the first executable `node` on PATH.
 pub(crate) fn node(config: &Config) -> Result<PathBuf, Issue> {
@@ -779,7 +796,7 @@ pub(crate) fn node(config: &Config) -> Result<PathBuf, Issue> {
         None => config
             .search_path
             .iter()
-            .map(|d| d.join("node"))
+            .map(|d| d.join(NODE))
             .find(|p| executable(p))
             .ok_or_else(|| not_found("ui.node is not set and there is no node on PATH"))?,
     };
@@ -790,12 +807,13 @@ fn search_path(dirs: &[PathBuf]) -> String {
     dirs.iter()
         .map(|d| d.display().to_string())
         .collect::<Vec<_>>()
-        .join(":")
+        .join(if cfg!(windows) { ";" } else { ":" })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use umx_core::ports::UiProcess;
@@ -836,6 +854,7 @@ mod tests {
         fs::create_dir_all(dir.join(".next/standalone")).unwrap();
         fs::write(dir.join("bin/serve.mjs"), "").unwrap();
         fs::write(dir.join(".next/standalone/server.js"), "").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         dir
     }
@@ -865,6 +884,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn a_missing_or_open_app_folder_is_refused() {
         let root = temp();
@@ -938,6 +958,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(unix)] // a `node` with an executable bit; Windows looks for node.exe
     #[test]
     fn node_comes_from_ui_node_else_path_else_a_refusal() {
         let root = temp();
@@ -1351,18 +1372,19 @@ mod tests {
     #[test]
     fn a_daemon_that_accepts_but_never_answers_ends_the_view_near_five_seconds() {
         use std::io::{Read, Write};
-        use std::os::unix::net::UnixListener;
         for heartbeat in [false, true] {
             let socket = PathBuf::from(format!(
                 "/tmp/umx-ui-mute-{}-{heartbeat}.sock",
                 std::process::id()
             ));
             let _ = fs::remove_file(&socket);
-            let listener = UnixListener::bind(&socket).unwrap();
+            let listener = umx_conn::Listener::bind(&socket).unwrap();
             std::thread::spawn(move || {
                 let mut held = Vec::new();
-                for (n, stream) in listener.incoming().enumerate() {
-                    let Ok(mut stream) = stream else { return };
+                for n in 0.. {
+                    let Ok(mut stream) = listener.accept() else {
+                        return;
+                    };
                     let mut request = Vec::new();
                     let _ = stream.read_to_end(&mut request);
                     if n == 0 {

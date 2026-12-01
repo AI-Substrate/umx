@@ -232,6 +232,7 @@ fn a_missing_size_is_refused() {
 }
 
 /// Security: a symlink at the temp name is refused, never written through, and left for the user to look at.
+#[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
 #[test]
 fn a_symlinked_temp_name_is_refused() {
     let w = World::new();

@@ -174,6 +174,23 @@ pub(crate) fn sync_folder(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// rename over what is at `to`. Windows refuses it while another process holds `to` open without delete sharing
+/// (a virus scanner or the search indexer, for a moment), so there it tries again for up to a second.
+pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+        let busy = |e: &io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 33));
+        for _ in 0..20 {
+            match fs::rename(from, to) {
+                Err(e) if busy(&e) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                other => return other,
+            }
+        }
+    }
+    fs::rename(from, to)
+}
+
 /// Bytes free for this user on the file system holding `path`: statvfs's available blocks times the fragment
 /// size on Unix, GetDiskFreeSpaceExW's caller-available bytes on Windows.
 pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {

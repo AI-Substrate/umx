@@ -12,7 +12,6 @@ use umx_core::provenance::{
 };
 
 fn tool(search_path: &[PathBuf], by: Instant) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     search_path
         .iter()
         .filter(|dir| dir.is_absolute())
@@ -20,11 +19,9 @@ fn tool(search_path: &[PathBuf], by: Instant) -> Option<PathBuf> {
             if Instant::now() >= by {
                 return None;
             }
-            let path = dir.join("pij-rs");
-            let metadata = path.metadata().ok()?;
-            if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-                return None;
-            }
+            let path = crate::executable_names("pij-rs")
+                .map(|name| dir.join(name))
+                .find(|p| crate::is_executable(p))?;
             let path = path.canonicalize().ok()?;
             (Instant::now() < by).then_some(path)
         })

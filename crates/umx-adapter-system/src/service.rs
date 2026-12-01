@@ -971,9 +971,16 @@ mod run_key {
             format!("\"{program}\" daemon start --service")
         }
 
+        /// The home as `umx daemon install` names it: canonical, long names, no `\\?\` prefix.
+        fn home_text(&self) -> Option<String> {
+            let home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+            let text = home.to_str()?;
+            Some(text.strip_prefix(r"\\?\").unwrap_or(text).to_owned())
+        }
+
         fn spec_of(&self, value: &str) -> Option<ServiceSpec> {
             let program = value.strip_prefix('"')?.split('"').next()?.to_owned();
-            let home = self.home.to_str()?.to_owned();
+            let home = self.home_text()?;
             Some(ServiceSpec {
                 program,
                 log: self.home.join("daemon.log").to_str()?.to_owned(),
@@ -1209,7 +1216,10 @@ mod run_key {
                     return Err(ServiceError::BadPath(path.clone()));
                 }
             }
-            if !Path::new(&spec.home).eq(&self.home) {
+            if !self
+                .home_text()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&spec.home))
+            {
                 return Err(ServiceError::Failed(
                     "on Windows the login service runs only the default UMX_HOME (%USERPROFILE%\\.umx)".into(),
                 ));
@@ -1269,10 +1279,14 @@ mod run_key_tests {
         let key = RunKey::new(home.clone(), true);
         let _ = key.uninstall();
         assert_eq!(key.status().unwrap(), ServiceState::NotInstalled);
+        // As `umx daemon install` names it: canonical (the temp folder may be an 8.3 short name), no \\?\.
+        let canonical = std::fs::canonicalize(&home).unwrap();
+        let canonical = canonical.to_str().unwrap();
+        let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(canonical);
         let spec = ServiceSpec {
             program: r"C:\Program Files\umx\umx.exe".into(),
-            home: home.to_str().unwrap().into(),
-            log: home.join("daemon.log").to_str().unwrap().into(),
+            home: canonical.into(),
+            log: format!(r"{canonical}\daemon.log"),
             path: None,
             background: false,
         };

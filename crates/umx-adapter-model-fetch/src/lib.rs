@@ -18,8 +18,34 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+/// A file's (device, inode) and owner. Windows has neither: files inherit the profile's ACL (ruling 7), so every
+/// file reads as one identity owned by user 0, and the symlink checks on the path are what stand.
+fn id(meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let id = {
+        let _ = meta;
+        (0, 0)
+    };
+    id
+}
+
+fn owner(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    let owner = std::os::unix::fs::MetadataExt::uid(meta);
+    #[cfg(windows)]
+    let owner = {
+        let _ = meta;
+        0
+    };
+    owner
+}
 use std::time::Duration;
 use umx_core::models::FileHasher;
 use umx_core::ports::model_fetcher::safe_file_name;
@@ -198,7 +224,8 @@ impl HfModelFetcher {
         let temp = folder.join(format!(".{name}.part"));
         let mut out = create_temp(&temp, name)?;
         // The folder must be the user's: compare its owner with the temp file just made (no getuid here).
-        let mine = out.metadata().map_err(|e| write_error(name, &e))?.uid();
+        let mine = out.metadata().map_err(|e| write_error(name, &e))?;
+        let mine = owner(&mine);
         if uid.is_none() {
             check_owned(folder, mine, name).inspect_err(|_| {
                 let _ = fs::remove_file(&temp);
@@ -259,7 +286,7 @@ impl HfModelFetcher {
                 out.metadata().map_err(|e| write_error(name, &e))?,
                 fs::symlink_metadata(&temp).map_err(|e| write_error(name, &e))?,
             );
-            if (ours.dev(), ours.ino()) != (now.dev(), now.ino()) {
+            if id(&ours) != id(&now) {
                 return Err(FetchError::Path {
                     file: name.to_string(),
                     reason: "its temp file was replaced while it was written".to_string(),
@@ -336,12 +363,11 @@ fn create_temp(temp: &Path, name: &str) -> Result<File, FetchError> {
         }
         fs::remove_file(temp).map_err(|e| write_error(name, &e))?;
     }
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)
-        .map_err(|e| write_error(name, &e))
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(temp).map_err(|e| write_error(name, &e))
 }
 
 /// Whether `target` is already the pinned file: a regular file (not a symlink) whose bytes hash to `sha256`, and the
@@ -359,7 +385,7 @@ fn present(target: &Path, sha256: &str) -> bool {
     let Ok(opened) = file.metadata() else {
         return false;
     };
-    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+    if id(&opened) != id(&before) {
         return false;
     }
     let mut hasher = FileHasher::default();
@@ -378,7 +404,7 @@ fn present(target: &Path, sha256: &str) -> bool {
 fn check_owned(folder: &Path, uid: u32, name: &str) -> Result<(), FetchError> {
     for dir in [folder, folder.parent().unwrap_or(folder)] {
         let m = fs::symlink_metadata(dir).map_err(|e| write_error(name, &e))?;
-        if m.file_type().is_symlink() || !m.is_dir() || m.uid() != uid {
+        if m.file_type().is_symlink() || !m.is_dir() || owner(&m) != uid {
             return Err(FetchError::Path {
                 file: name.to_string(),
                 reason: format!(
@@ -402,12 +428,15 @@ fn make_folder(path: &Path, name: &str) -> Result<(), FetchError> {
             reason: "the model's folder is a symlink".to_string(),
         });
     }
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path).map_err(|e| write_error(name, &e))?;
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .map_err(|e| write_error(name, &e))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| write_error(name, &e))
+    Ok(())
 }
 
 impl ModelFetcher for HfModelFetcher {

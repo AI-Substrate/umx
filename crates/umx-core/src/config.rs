@@ -704,7 +704,7 @@ pub fn parse_value(spec: &KeySpec, text: &str) -> Result<ConfigValue, &'static s
             ConfigValue::Decimal(Decimal::new(text.parse().map_err(|_| spec.expected)?))
         }
         ValueKind::Folders => ConfigValue::List(
-            text.split(':')
+            text.split(LIST_SEPARATOR)
                 .filter(|d| !d.is_empty())
                 .map(str::to_string)
                 .collect(),
@@ -1004,12 +1004,15 @@ fn default_value(spec: &KeySpec, full: &str, defaults: &Entries) -> Option<Confi
         .or_else(|| spec.default.and_then(|d| parse_value(spec, d).ok()))
 }
 
+/// What separates folders in a folders env value (UMX_ROOTS): `:` as in PATH, or `;` on Windows, where paths hold `:`.
+pub const LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
 /// An env value for a setting: folders keep only absolute entries (UMX_ROOTS as before), others must be valid.
 fn env_value(spec: &KeySpec, raw: &str) -> Option<ConfigValue> {
     match spec.kind {
         ValueKind::Folders => {
             let dirs: Vec<String> = raw
-                .split(':')
+                .split(LIST_SEPARATOR)
                 .map(str::trim)
                 .filter(|d| GraphDir::parse(d).is_ok())
                 .map(str::to_string)

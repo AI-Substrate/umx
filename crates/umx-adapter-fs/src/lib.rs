@@ -430,7 +430,7 @@ pub(crate) fn sync_temp(file: &fs::File, _path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(from, to)?;
+    os::rename(from, to)?;
     #[cfg(test)]
     tests::note(tests::Event::Renamed(from.to_path_buf(), to.to_path_buf()));
     Ok(())

@@ -449,7 +449,6 @@ fn through_cli(a: &Args, work: &Path, graph: &str, parent: &str) -> Result<Value
 /// there (or a symlink planted at the name) fails instead of being used. Short: the daemon socket path inside it
 /// must stay under 104 bytes.
 fn work_dir() -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -458,8 +457,10 @@ fn work_dir() -> Result<PathBuf, String> {
         std::process::id(),
         nanos & 0xf_ffff
     ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
         .create(&work)
         .map_err(|e| format!("make {}: {e}", work.display()))?;
     let socket = work.join("h/run/umx.sock");
