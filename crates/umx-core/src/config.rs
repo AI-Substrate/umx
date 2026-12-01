@@ -687,7 +687,7 @@ pub fn validate(spec: &KeySpec, value: &ConfigValue) -> Result<(), &'static str>
                 n.is_finite() && (f64::from(min) / 1e4..=f64::from(max) / 1e4).contains(&n)
             })
         }
-        (ValueKind::Path, ConfigValue::Text(t)) => is_text(t) && t.starts_with('/'),
+        (ValueKind::Path, ConfigValue::Text(t)) => is_text(t) && crate::ports::is_absolute_path(t),
         (ValueKind::Folder, ConfigValue::Text(t)) => {
             t.len() <= 1024 && !t.chars().any(char::is_control) && GraphDir::parse(t).is_ok()
         }

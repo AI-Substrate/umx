@@ -2274,7 +2274,6 @@ impl ModelFetcher for FakeModelFetcher {
         models: &str,
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<Vec<FileFetched>, FetchError> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use std::path::Path;
         for f in &source.files {
             if !model_fetcher::safe_file_name(&f.path) {
@@ -2290,7 +2289,9 @@ impl ModelFetcher for FakeModelFetcher {
             reason: e.kind().to_string(),
         };
         std::fs::create_dir_all(&folder).map_err(|e| write(&folder, e))?;
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+        // Windows: the folder inherits the profile's ACL (ruling 7).
+        #[cfg(unix)]
+        std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .map_err(|e| write(&folder, e))?;
         let mut out = Vec::new();
         for f in &source.files {
@@ -2333,12 +2334,11 @@ impl ModelFetcher for FakeModelFetcher {
             }
             let temp = Path::new(&folder).join(format!(".{}.part", f.path));
             let _ = std::fs::remove_file(&temp);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .map_err(|e| write(&f.path, e))?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&temp).map_err(|e| write(&f.path, e))?;
             std::io::Write::write_all(&mut file, &bytes).map_err(|e| write(&f.path, e))?;
             std::fs::rename(&temp, &target).map_err(|e| write(&f.path, e))?;
             self.downloads.fetch_add(1, Ordering::SeqCst);

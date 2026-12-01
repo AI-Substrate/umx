@@ -5,7 +5,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use umx_core::config::{FILE_NAME, REPO_DIR};
@@ -52,22 +51,18 @@ pub(crate) fn read_small(
 /// The owner and mode rules for a regular file's metadata: owned by this user, not writable by group or others,
 /// and no `deny` bit set.
 fn judge(meta: &fs::Metadata, deny: u32, deny_reason: &'static str) -> Option<&'static str> {
-    if meta.uid() != current_uid() {
+    if crate::os::uid(meta) != current_uid() {
         Some(REFUSED_OWNER)
-    } else if meta.mode() & 0o022 != 0 {
+    } else if crate::os::mode(meta) & 0o022 != 0 {
         Some(REFUSED_WRITABLE)
-    } else if meta.mode() & deny != 0 {
+    } else if crate::os::mode(meta) & deny != 0 {
         Some(deny_reason)
     } else {
         None
     }
 }
 
-/// The current user's id. One of this crate's two libc wrappers, with `available_bytes` (rules.toml [owned] libc).
-pub(crate) fn current_uid() -> u32 {
-    // SAFETY: getuid takes no arguments, cannot fail and reads no memory of ours.
-    unsafe { libc::getuid() }
-}
+pub(crate) use crate::os::current_uid;
 
 pub(crate) const REFUSED_READABLE: &str = "group or others can read it (run chmod 600 on it)";
 
@@ -332,11 +327,10 @@ pub(crate) fn replace_file(
         if crate::tests::fault(&crate::tests::Fault::Temp) {
             return Err(std::io::Error::from(ErrorKind::StorageFull));
         }
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&temp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        crate::os::create_mode(&mut options, mode);
+        let mut f = options.open(&temp)?;
         f.write_all(bytes)?;
         crate::sync_temp(&f, &temp)?;
         if !still()? {
@@ -515,7 +509,8 @@ impl Secrets for FsSecrets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     pub struct TempRoot(pub PathBuf);
 
@@ -593,14 +588,20 @@ mod tests {
         match fs3 {
             Fs3::Missing => {}
             Fs3::File(bytes) => fs::write(dir.join(FILE_NAME), bytes).unwrap(),
+            #[cfg(unix)]
             Fs3::Mode(bytes, mode) => {
                 fs::write(dir.join(FILE_NAME), bytes).unwrap();
                 fs::set_permissions(dir.join(FILE_NAME), fs::Permissions::from_mode(mode)).unwrap();
             }
+            #[cfg(unix)]
             Fs3::Symlink(bytes) => {
                 fs::write(temp.0.join("elsewhere.toml"), bytes).unwrap();
                 std::os::unix::fs::symlink(temp.0.join("elsewhere.toml"), dir.join(FILE_NAME))
                     .unwrap();
+            }
+            #[cfg(windows)]
+            Fs3::Mode(..) | Fs3::Symlink(_) => {
+                unreachable!("Unix only: those clauses skip Windows")
             }
         }
         (port.with_flowspace3(dir), temp)
@@ -612,6 +613,9 @@ mod tests {
         fs::create_dir_all(temp.0.join("work/other")).unwrap();
         if let Gf::Symlink(bytes) = gf {
             fs::write(temp.0.join("elsewhere"), bytes).unwrap();
+            #[cfg(windows)]
+            unreachable!("Unix only: the symlink clause skips Windows {bytes:?}");
+            #[cfg(unix)]
             std::os::unix::fs::symlink(
                 temp.0.join("elsewhere"),
                 temp.0.join("work/repo/Graphfile"),
@@ -633,6 +637,7 @@ mod tests {
         cf_g8_the_graphfile_is_at_the_repo_top(),
     );
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     /// Each file's mode (architect, s17): umx's own files owner-only, the Graphfile, which git shares, 0644; a write
     /// and a swap alike.
     #[test]
@@ -668,6 +673,7 @@ mod tests {
 
     fn write_secrets(port: &FsSecrets, text: &str) {
         fs::write(&port.file, text).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&port.file, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
@@ -687,13 +693,10 @@ mod tests {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder).unwrap();
         }
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        crate::os::create_mode(&mut options, 0o600);
+        let f = options.open(path).unwrap();
         f.set_len(4 << 30).unwrap();
     }
 
@@ -721,6 +724,7 @@ mod tests {
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn untrusted_config_files_are_refused_for_read_and_write() {
         let (port, _root, temp) = config_files();
@@ -729,6 +733,7 @@ mod tests {
         let file = home.join(FILE_NAME);
         fs::write(&file, b"roots = [\"/\"]\n").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
         fn refused<T: std::fmt::Debug>(r: Result<T, ConfigFilesError>) -> &'static str {
             match r {
                 Err(ConfigFilesError::Refused { reason, .. }) => reason,
@@ -760,6 +765,7 @@ mod tests {
         assert_eq!(refused(port.read(&ConfigFile::Repo(repo))), REFUSED_SYMLINK);
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     /// F49: umx's small files are trusted on the open handle. [`plant`] swaps the path between the open and the trust
     /// judgment. An untrusted file opened then swapped for a trusted one is still refused; a trusted file opened then
     /// swapped for an untrusted one is read, and its own bytes come back. Judging by path gets both wrong. One test
@@ -781,14 +787,17 @@ mod tests {
         });
     }
 
+    #[cfg(unix)] // only the Unix swap tests above use it
     const OPENED: &[u8] = b"OPENED=opened\n";
 
+    #[cfg(unix)] // only the Unix swap tests above use it
     fn machine_config() -> (FsConfigFiles, PathBuf, TempRoot) {
         let (config, _root, temp) = config_files();
         let file = temp.0.join("home").join(FILE_NAME);
         (config, file, temp)
     }
 
+    #[cfg(unix)] // only the Unix swap tests above use it
     fn state() -> (crate::local_state::FsLocalState, PathBuf, TempRoot) {
         use umx_core::local_state::{STATE_DIR, STATE_FILE};
         use umx_core::ports::LocalState;
@@ -799,6 +808,7 @@ mod tests {
         (state, file, temp)
     }
 
+    #[cfg(unix)] // only the Unix swap tests above use it
     fn state_refused(r: Result<Option<Vec<u8>>, umx_core::ports::LocalStateError>) -> &'static str {
         match r {
             Err(umx_core::ports::LocalStateError::Refused { reason, .. }) => reason,
@@ -806,6 +816,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // only the Unix swap tests above use it
     fn config_refused(r: Result<Option<Vec<u8>>, ConfigFilesError>) -> &'static str {
         match r {
             Err(ConfigFilesError::Refused { reason, .. }) => reason,
@@ -813,6 +824,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn config_opened_untrusted_then_swapped_is_refused() {
         let (config, file, _temp) = machine_config();
@@ -823,6 +835,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn config_opened_trusted_then_swapped_reads_its_own_bytes() {
         let (config, file, _temp) = machine_config();
@@ -833,6 +846,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn secrets_opened_untrusted_then_swapped_is_refused() {
         let (secrets, _temp) = secrets();
@@ -840,6 +854,7 @@ mod tests {
         assert!(secrets.lookup("OPENED").is_none());
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn secrets_opened_trusted_then_swapped_reads_its_own_bytes() {
         let (secrets, _temp) = secrets();
@@ -847,6 +862,7 @@ mod tests {
         assert_eq!(secrets.lookup("OPENED").unwrap().1.expose(), "opened");
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn state_opened_untrusted_then_swapped_is_refused() {
         use umx_core::ports::LocalState;
@@ -855,6 +871,7 @@ mod tests {
         assert_eq!(state_refused(state.read()), REFUSED_READABLE);
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn state_opened_trusted_then_swapped_reads_its_own_bytes() {
         use umx_core::ports::LocalState;
@@ -863,6 +880,7 @@ mod tests {
         assert_eq!(state.read().unwrap().as_deref(), Some(OPENED));
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     /// F51 (review R108-F1): when the owner cannot open the file, the refusal and its chmod repair still come
     /// back, not a bare permission error (which startup reported as write_failed). A file whose path shows nothing
     /// to refuse (0000) stays an io error: the path look never invents a reason, and never allows a read.
@@ -908,6 +926,7 @@ mod tests {
         assert_eq!(state_refused(state.read()), REFUSED_READABLE);
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn an_open_secrets_file_is_ignored() {
         let (port, _temp) = secrets();
