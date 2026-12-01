@@ -90,12 +90,13 @@ pub(crate) fn no_follow(options: &mut fs::OpenOptions, folder: bool) {
 /// True if a [`no_follow`] open failed because the path is a link (ELOOP). Never on Windows, where the link opens.
 pub(crate) fn is_link_refusal(e: &io::Error) -> bool {
     #[cfg(unix)]
-    return e.raw_os_error() == Some(libc::ELOOP);
+    let link = e.raw_os_error() == Some(libc::ELOOP);
     #[cfg(windows)]
-    {
+    let link = {
         let _ = e;
         false
-    }
+    };
+    link
 }
 
 /// A folder opened to be listed, never through a link, with its metadata from the handle: Err when `dir` is a link
@@ -167,12 +168,10 @@ pub(crate) fn stamp_parts(meta: &fs::Metadata) -> [u64; 5] {
 /// and a folder cannot be opened for a flush without write access).
 pub(crate) fn sync_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    return fs::File::open(folder)?.sync_all();
+    fs::File::open(folder)?.sync_all()?;
     #[cfg(windows)]
-    {
-        let _ = folder;
-        Ok(())
-    }
+    let _ = folder;
+    Ok(())
 }
 
 /// Bytes free for this user on the file system holding `path`: statvfs's available blocks times the fragment
