@@ -30,6 +30,7 @@ echo "CC_aarch64_pc_windows_msvc=clang-cl"
 echo "CXX_aarch64_pc_windows_msvc=clang-cl"
 # C++ exceptions on, as cl.exe builds have them (/EHsc): the cc crate adds it for cl.exe only, and llama-cpp-sys-2's
 # wrapper uses try and throw.
-echo "CXXFLAGS_aarch64_pc_windows_msvc=/EHsc"
+# The dash form: Git Bash rewrites a leading / in an environment value into a Windows path.
+echo "CXXFLAGS_aarch64_pc_windows_msvc=-EHsc"
 echo "CMAKE_GENERATOR=Ninja"
 echo "windows-arm64-env: $n MSVC variables from $vs, clang-cl $(clang-cl --version | head -1 | tr -d '\r')" >&2
