@@ -81,6 +81,9 @@ How umx differs on Windows:
 
 - Its home is `%USERPROFILE%\.umx` (`UMX_HOME` still overrides it), with the same layout as `~/.umx`. Files there take
   the profile folder's permissions, which only you and administrators can read; umx sets no permissions of its own.
+  So its ownership and mode checks on Windows rely on that folder's access list: keep `UMX_HOME` and the caches
+  (`%LOCALAPPDATA%\umx`) in a folder only you can write to. The defaults are; a shared or synced folder others can
+  write to is not.
 - The CLI and the daemon talk over a named pipe that only your Windows account can open (other users and other
   machines are refused), not a socket file.
 - `umx daemon install` writes the HKCU `Run` key, so the daemon starts at every sign-in for the default home only,
