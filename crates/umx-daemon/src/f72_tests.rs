@@ -590,7 +590,7 @@ fn a_load_during_the_reload_never_takes_a_waiting_graphs_alias() {
     assert!(!load.errors.is_empty(), "{}", load.to_json());
     let s = d.services.read().unwrap();
     let a = s.loaded("a").expect("a came back");
-    assert_eq!(a.dir.as_str(), root.join("a").display().to_string());
+    assert_eq!(a.dir.as_str(), stored(&root.join("a")));
     assert!(s.graph().remembered_loaded("a").is_none(), "a is in memory");
     drop(s);
     let status = ok(d.handle(&Request::new("daemon status", Vec::new(), build())));
