@@ -69,6 +69,15 @@ jobs:
             target: aarch64-apple-darwin
             arch: arm64
             file: Mach-O 64-bit executable arm64
+          # Windows: arch is the OS's own answer and file the PE header's machine field (x64 8664, Arm64 aa64).
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            arch: AMD64
+            file: "8664"
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: ARM64
+            file: aa64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -79,12 +88,17 @@ jobs:
       RELEASE_CREATED: ${{ needs.release-please.outputs.release_created }}
       RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
     steps:
-      # The machine is the expected architecture, never emulated (C1).
+      # The machine is the expected architecture, never emulated (C1). On Windows the OS is asked: Git Bash may itself
+      # run under emulation.
       - name: Architecture
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
         run: |
-          actual="$(uname -m)"
+          if [[ "$TARGET" == *-windows-msvc ]]; then
+            actual="$(powershell.exe -NoProfile -Command '(Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").PROCESSOR_ARCHITECTURE' | tr -d '\r')"
+          else
+            actual="$(uname -m)"
+          fi
           echo "uname -m: $actual (expected $EXPECTED_ARCH)"
           [ "$actual" = "$EXPECTED_ARCH" ]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,14 +106,24 @@ jobs:
           ref: ${{ env.SHA }}
           persist-credentials: false
       # rust-toolchain.toml's compiler, whose host must be this leg's target: a native build, not a cross build (Q4).
+      # On Windows, git allows long paths first: llama.cpp's submodule holds paths over the 260-character limit, which
+      # cargo's git checkout refuses otherwise.
       - name: Rust toolchain
         run: |
           [ "$(git rev-parse HEAD)" = "$SHA" ]
+          if [[ "$TARGET" == *-windows-msvc ]]; then git config --global core.longpaths true; fi
           rustup toolchain install
           rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
           rustc -vV
-          host="$(rustc -vV | sed -n 's/^host: //p')"
+          host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
           [ "$host" = "$TARGET" ]
+          bin=target/release/umx
+          if [[ "$TARGET" == *-windows-msvc ]]; then bin=target/release/umx.exe; fi
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+      # llama.cpp's C and C++ build with clang-cl on Arm64 Windows, not cl.exe (scripts/windows-arm64-env says why).
+      - name: Arm64 C and C++ compiler
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        run: scripts/windows-arm64-env >> "$GITHUB_ENV"
       # A release says when it was built as its commit's time in UTC, in `just dev`'s format: the same on every
       # target's build of one commit, so the cli and daemon of one release always match (docs/versioning.md).
       - name: Build
@@ -108,31 +132,41 @@ jobs:
           export UMX_BUILD_ID
           cargo build --release --locked -p umx
           home="$(mktemp -d)"
-          built="$(HOME="$home" UMX_HOME="$home" target/release/umx version --json | jq -r .data.cli.built)"
+          umxhome="$home"
+          if command -v cygpath >/dev/null; then umxhome="$(cygpath -m "$home")"; fi
+          built="$(HOME="$umxhome" USERPROFILE="$umxhome" UMX_HOME="$umxhome" "$BIN" version --json | jq -r .data.cli.built | tr -d '\r')"
           rm -rf "$home"
           echo "built: $built"
-          [ "$built" = "$UMX_BUILD_ID" ] || { echo "target/release/umx says built $built, want $UMX_BUILD_ID" >&2; exit 1; }
+          [ "$built" = "$UMX_BUILD_ID" ] || { echo "$BIN says built $built, want $UMX_BUILD_ID" >&2; exit 1; }
       - name: Binary architecture
         env:
           EXPECTED_FILE: ${{ matrix.file }}
         run: |
-          desc="$(file -b target/release/umx)"
-          echo "file: $desc"
-          [[ "$desc" == "$EXPECTED_FILE"* ]] || { echo "target/release/umx is not $EXPECTED_FILE" >&2; exit 1; }
+          if [[ "$TARGET" == *-windows-msvc ]]; then
+            pe="$(od -An -tu4 -j60 -N4 "$BIN" | tr -d ' ')"
+            desc="$(od -An -tx1 -j"$pe" -N6 "$BIN" | tr -d ' ')"
+            echo "PE signature and machine: $desc"
+            want="50450000${EXPECTED_FILE:2:2}${EXPECTED_FILE:0:2}"
+            [ "$desc" = "$want" ] || { echo "$BIN is not a PE image for machine $EXPECTED_FILE" >&2; exit 1; }
+          else
+            desc="$(file -b "$BIN")"
+            echo "file: $desc"
+            [[ "$desc" == "$EXPECTED_FILE"* ]] || { echo "$BIN is not $EXPECTED_FILE" >&2; exit 1; }
+          fi
       # The binary reports the workspace version and this commit in full (docs/versioning.md), and, in a release, the
       # version release-please tagged; then it runs: daemon, a graph write and read, a docs topic.
       - name: Smoke run
         run: |
-          version="$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "umx") | .version')"
+          version="$(cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[] | select(.name == "umx") | .version' | tr -d '\r')"
           if [ "$RELEASE_CREATED" = true ]; then
             echo "release $RELEASE_VERSION"
             [ "$version" = "$RELEASE_VERSION" ]
           fi
-          scripts/release-assets smoke target/release/umx "$version" "$SHA"
+          scripts/release-assets smoke "$BIN" "$version" "$SHA"
       - name: Package
         run: |
-          scripts/release-assets package "$TARGET" target/release/umx dist
-          cat "dist/umx-$TARGET.tar.gz.sha256"
+          scripts/release-assets package "$TARGET" "$BIN" dist
+          cat "dist/$(scripts/release-assets name "$TARGET").sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: umx-${{ matrix.target }}
@@ -182,13 +216,14 @@ jobs:
         run: |
           [ "$(git rev-parse HEAD)" = "$SHA" ]
           [ "$TAG" = "v$VERSION" ]
-          targets=(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
+          targets=(aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
           scripts/release-assets verify dist "${targets[@]}"
           mkdir release
           files=()
           for target in "${targets[@]}"; do
-            cp "dist/umx-$target.tar.gz" release/
-            files+=("umx-$target.tar.gz")
+            archive="$(scripts/release-assets name "$target")"
+            cp "dist/$archive" release/
+            files+=("$archive")
           done
           for script in install.sh install.ps1; do
             if [ -f "$script" ]; then
@@ -205,6 +240,8 @@ jobs:
             release/umx-aarch64-apple-darwin.tar.gz
             release/umx-x86_64-unknown-linux-gnu.tar.gz
             release/umx-aarch64-unknown-linux-gnu.tar.gz
+            release/umx-x86_64-pc-windows-msvc.zip
+            release/umx-aarch64-pc-windows-msvc.zip
             release/SHA256SUMS
       # The release is still release-please's draft and its tag names the commit the legs built.
       - name: Check the draft

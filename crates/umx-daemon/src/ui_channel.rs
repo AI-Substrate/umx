@@ -182,7 +182,7 @@ const BUSY_RECHECK: Duration = Duration::from_millis(300);
 thread_local! {
     /// The connection the `ui wait` on this thread answers, set by `Daemon::serve` for that request only (a wait
     /// answered in a test has none, and never looks).
-    pub(crate) static WAIT_CLIENT: std::cell::RefCell<Option<std::os::unix::net::UnixStream>> =
+    pub(crate) static WAIT_CLIENT: std::cell::RefCell<Option<umx_conn::Stream>> =
         const { std::cell::RefCell::new(None) };
 }
 

@@ -156,14 +156,14 @@ fn a_fifth_wait_is_refused_ui_waiters_busy() {
 fn a_restart_quiesce_answers_every_socket_wait_empty() {
     let (d, root, epoch) = daemon("quiesce");
     let socket = root.join("s.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = umx_conn::Listener::bind(&socket).unwrap();
     let in_flight = Arc::new(AtomicUsize::new(0));
     let accepting = Arc::clone(&d);
     std::thread::spawn(move || accept(&accepting, listener, SLOTS, &in_flight));
     let ask = |request: Request| {
         let socket = socket.clone();
         std::thread::spawn(move || {
-            let mut stream = UnixStream::connect(socket).unwrap();
+            let mut stream = umx_conn::Stream::connect(&socket).unwrap();
             stream.write_all(request.to_json().as_bytes()).unwrap();
             stream.shutdown(Shutdown::Write).unwrap();
             let mut bytes = Vec::new();
@@ -208,7 +208,7 @@ fn a_restart_quiesce_answers_every_socket_wait_empty() {
 fn a_wait_whose_client_hung_up_ends_at_once_and_a_live_one_still_gets_its_reply() {
     let (d, root, epoch) = daemon("hangup");
     let socket = root.join("s.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = umx_conn::Listener::bind(&socket).unwrap();
     let in_flight = Arc::new(AtomicUsize::new(0));
     let accepting = Arc::clone(&d);
     std::thread::spawn(move || accept(&accepting, listener, SLOTS, &in_flight));
@@ -220,7 +220,7 @@ fn a_wait_whose_client_hung_up_ends_at_once_and_a_live_one_still_gets_its_reply(
         }
     };
     let begin = || {
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = umx_conn::Stream::connect(&socket).unwrap();
         stream
             .write_all(wait(20_000, 0, Some(epoch.clone())).to_json().as_bytes())
             .unwrap();

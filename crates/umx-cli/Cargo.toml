@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 umx-protocol.workspace = true
+umx-conn.workspace = true

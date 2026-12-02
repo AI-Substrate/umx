@@ -14,7 +14,7 @@ One line installs it on macOS (Apple silicon) and Linux (x86_64 or arm64):
 
     curl -fsSL https://github.com/AI-Substrate/umx/releases/latest/download/install.sh | sh
 
-On Windows, one PowerShell line installs it inside WSL 2 (umx runs there, as Linux):
+On Windows (x64 or Arm64), one PowerShell line installs the native `umx.exe`:
 
     irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1 | iex
 
@@ -106,10 +106,10 @@ skill and the daemon service):
 
     curl -fsSL https://github.com/AI-Substrate/umx/releases/latest/download/install.sh | sh
 
-Releases are for macOS on Apple silicon and Linux on x86_64 or arm64 with glibc 2.35 or newer. On Windows, umx runs
-only inside WSL 2: in PowerShell, `irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1 | iex`
-runs this line in your default WSL 2 distro. Pinned versions, Windows, checking a download, upgrading and
-uninstalling: [docs/install.md](docs/install.md).
+Releases are for macOS on Apple silicon, Linux on x86_64 or arm64 with glibc 2.35 or newer, and Windows on x64 or
+Arm64. On Windows, in PowerShell, `irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1 | iex`
+installs `umx.exe` into `%LOCALAPPDATA%\Programs\umx` and puts it on your user `PATH` (`-Wsl` installs it inside WSL 2
+instead). Pinned versions, Windows, checking a download, upgrading and uninstalling: [docs/install.md](docs/install.md).
 A release has no graph view: [The UI](#the-ui).
 
 ### Build from source
@@ -120,7 +120,8 @@ Build umx from this repository on a machine no release fits, or to work on umx. 
   rustup fetches it on the first build.
 - [just](https://github.com/casey/just), the command runner.
 - A C and C++ compiler and `cmake`, for the bundled llama.cpp (the local embedder). On macOS the Xcode command
-  line tools and `brew install cmake` cover it.
+  line tools and `brew install cmake` cover it; on Windows, Visual Studio's C++ build tools (MSVC), cmake and LLVM
+  (clang, for bindgen), with `git config --global core.longpaths true` (llama.cpp has paths over 260 characters).
 - Node.js 20.9 or later, with `npx` (installs the `/umx` skill from the skills CLI) and `pnpm` (builds the UI).
 - About 20 GB of free disk. The first build is slow (llama.cpp builds through cmake) and needs network access
   to fetch the pinned Rust toolchain and the crates.
@@ -142,8 +143,8 @@ by hand and leave it running:
 
     umx daemon start          # in another window; it runs in the foreground
 
-or install it as a per-user service (a launchd agent on macOS, a systemd user unit on Linux), so it starts at
-login and comes back if it crashes:
+or install it as a per-user service (a launchd agent on macOS, a systemd user unit on Linux, the HKCU Run key on
+Windows), so it starts at login and, on macOS and Linux, comes back if it crashes:
 
     umx daemon install        # run again after upgrading umx, so the service runs the new build
     umx daemon status         # is it running, which build, which embedder

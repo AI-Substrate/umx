@@ -490,7 +490,7 @@ fn a_start_serves_while_the_remembered_graphs_reload() {
 /// Holds the start-up reload before it reloads `alias`'s folder under `root`, until [`open_gate`].
 fn gate(root: &std::path::Path, alias: &str) -> ReloadGate {
     let gate: ReloadGate = Arc::new((Mutex::new(false), Condvar::new()));
-    let folder = root.join(alias).display().to_string();
+    let folder = stored(&root.join(alias));
     RELOAD_GATES
         .lock()
         .unwrap()
@@ -507,7 +507,30 @@ fn ungate(root: &std::path::Path) {
     RELOAD_GATES
         .lock()
         .unwrap()
-        .retain(|(f, _)| !f.starts_with(root.to_str().unwrap()));
+        .retain(|(f, _)| !f.starts_with(&stored(root)));
+}
+
+/// A folder as the registry stores it (GraphDir's one form): on Windows `C:/...`, never the `\\?\` form
+/// canonicalize gives.
+fn stored(folder: &std::path::Path) -> String {
+    umx_core::ports::GraphDir::parse(&folder.display().to_string())
+        .unwrap()
+        .as_str()
+        .to_string()
+}
+
+/// `cp -R from to`, with std so it runs where there is no cp.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
 }
 
 /// Graphs `aliases` (open, one node each) remembered under `root`, the daemon that made them stopped.
@@ -567,7 +590,7 @@ fn a_load_during_the_reload_never_takes_a_waiting_graphs_alias() {
     assert!(!load.errors.is_empty(), "{}", load.to_json());
     let s = d.services.read().unwrap();
     let a = s.loaded("a").expect("a came back");
-    assert_eq!(a.dir.as_str(), root.join("a").display().to_string());
+    assert_eq!(a.dir.as_str(), stored(&root.join("a")));
     assert!(s.graph().remembered_loaded("a").is_none(), "a is in memory");
     drop(s);
     let status = ok(d.handle(&Request::new("daemon status", Vec::new(), build())));
@@ -630,13 +653,7 @@ fn a_miss_on_a_waiting_copy_keeps_the_earliest_copy_primary() {
     new_graph(&d, &root.join("first"), "first", false);
     new_graph(&d, &root.join("x1"), "x1", false);
     ok(add(&d, "x1", "node in x"));
-    let copied = std::process::Command::new("cp")
-        .arg("-R")
-        .arg(root.join("x1"))
-        .arg(root.join("x2"))
-        .status()
-        .unwrap();
-    assert!(copied.success());
+    copy_dir(&root.join("x1"), &root.join("x2"));
     ok(d.handle(&op(
         Op::GraphLoad {
             path: root.join("x2").display().to_string(),

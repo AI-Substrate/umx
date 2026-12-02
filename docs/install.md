@@ -7,7 +7,7 @@ first: installing again restarts the running umx daemon, which other agents may 
 
 ## Install
 
-One line installs the latest release (on Windows, use the PowerShell line in Windows (WSL 2), below):
+One line installs the latest release (on Windows, use the PowerShell line in Windows, below):
 
     curl -fsSL https://github.com/AI-Substrate/umx/releases/latest/download/install.sh | sh
 
@@ -35,14 +35,14 @@ It never uses sudo, never edits a shell startup file, and never installs the /um
 those commands for you or your agent to run.
 
 Supported: macOS on Apple silicon, and Linux on x86_64 or arm64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or
-newer), including Linux inside WSL 2 on Windows (below). Refused, with nothing changed: macOS on Intel, musl Linux
-(Alpine), older glibc, WSL 1, other systems and other processors. On those, build from source:
+newer), including Linux inside WSL 2 on Windows (Windows, below). Refused, with nothing changed: macOS on Intel, musl
+Linux (Alpine), older glibc, WSL 1, other systems and other processors. On those, build from source:
 [Install in the README](../README.md#install).
 
-## Windows (WSL 2)
+## Windows
 
-umx runs on Windows only inside WSL 2, as Linux: there is no Windows build. In PowerShell (Windows PowerShell 5.1 or
-PowerShell 7, not as administrator), one line installs the latest release into your default WSL distro:
+umx runs natively on Windows 10 and 11, on x64 and Arm64 PCs. In PowerShell (Windows PowerShell 5.1 or PowerShell 7,
+not as administrator), one line installs the latest release:
 
     irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1 | iex
 
@@ -52,9 +52,109 @@ set in that window):
     & ([scriptblock]::Create((irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1))) -Version 0.1.0
 
 If umx may already be installed, check first, and ask the person before installing again (Install, above):
-`wsl ~/.local/bin/umx version --human`.
+`umx version --human`.
 
 What `install.ps1` does, in order:
+
+1. Checks a named version as install.sh does, and picks the release for this PC from its own architecture
+   (`umx-x86_64-pc-windows-msvc.zip` or `umx-aarch64-pc-windows-msvc.zip`), before anything runs.
+2. Downloads the zip and `SHA256SUMS` with Windows' `curl.exe`, over https only, into a temporary folder; checks the
+   zip's sha256 against its line in `SHA256SUMS` before opening it, and refuses a zip holding anything but
+   `umx-<target>/umx.exe`, `LICENSE` and `THIRD_PARTY_NOTICES`.
+3. Checks the new `umx.exe` runs here. Until this step nothing on the machine has changed.
+4. Stops a daemon that runs the old `umx.exe` (with that umx; Windows cannot replace a running program), moves the
+   old file aside and puts the new one at `%LOCALAPPDATA%\Programs\umx\umx.exe`, with `LICENSE` and
+   `THIRD_PARTY_NOTICES`.
+5. Adds that folder to your user `PATH` once (new terminals find `umx`; the window it ran in does at once), and says
+   when another `umx.exe` comes first on it.
+6. Gets the daemon running the new build: reinstalls a daemon service installed for this `umx.exe`, which starts it,
+   or else starts the daemon in the background with no window (its log: `%USERPROFILE%\.umx\daemon-start.log`;
+   `daemon.log` is the service's). Then it asks the daemon which build it runs.
+7. Runs `umx doctor --human`; run each command it names (After install).
+
+It needs no administrator rights, changes no execution policy, never installs the daemon service or the /umx skill
+itself, and ends with its exit code. Run with `irm ... | iex`, it leaves the PowerShell window open, sets
+`$LASTEXITCODE` (and the window's `PATH`) and nothing else in that session, and ends with an error when the install
+failed.
+
+How umx differs on Windows:
+
+- Its home is `%USERPROFILE%\.umx` (`UMX_HOME` still overrides it), with the same layout as `~/.umx`. Files there take
+  the profile folder's permissions, which only you and administrators can read; umx sets no permissions of its own.
+  So its ownership and mode checks on Windows rely on that folder's access list: keep `UMX_HOME` and the caches
+  (`%LOCALAPPDATA%\umx`) in a folder only you can write to. The defaults are; a shared or synced folder others can
+  write to is not.
+- The CLI and the daemon talk over a named pipe that only your Windows account can open (other users and other
+  machines are refused), not a socket file.
+- `umx daemon install` writes the HKCU `Run` key, so the daemon starts at every sign-in for the default home only,
+  and starts it now, in the background. It is not restarted if it crashes: `umx daemon status` shows it down, and
+  `umx daemon start` or the next sign-in brings it back. `umx daemon uninstall` stops it and removes the key.
+- `UMX_ROOTS` separates folders with `;`. Downloaded embedding models live in `%LOCALAPPDATA%\umx\models`. The
+  local embedder runs on the CPU (no GPU build on Windows).
+- `umx.exe` is not code signed. Installed by `install.ps1` it runs without a prompt; a zip downloaded by hand in a
+  browser is marked as from the internet, so Windows SmartScreen may warn the first time you run its `umx.exe`
+  (unblock it with `Unblock-File .\umx.exe` after you checked it, Verify on Windows below).
+
+To upgrade, run the install line again. To uninstall:
+
+    umx daemon uninstall                       # the daemon service, if you installed it; it also stops the daemon
+    umx daemon stop                            # a daemon started without the service
+    npx skills@1.7.6 remove umx -g             # the /umx skill, from every agent harness; asks first
+    Remove-Item -Recurse "$env:LOCALAPPDATA\Programs\umx"
+
+and remove that folder from your user `PATH` (Settings, System, About, Advanced system settings, Environment
+Variables). Your graphs and `%USERPROFILE%\.umx` stay, as Uninstall below says.
+
+### Verify on Windows
+
+To check provenance first, set `$version` and `$target` (`x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc` on an
+Arm PC), then, in a new folder, with the GitHub CLI (`gh`, signed in):
+
+    $archive = "umx-$target.zip"
+    $base = "https://github.com/AI-Substrate/umx/releases/download/v$version"
+    Set-Location (New-Item -ItemType Directory (Join-Path $env:TEMP "umx-$(Get-Random)"))
+    curl.exe --proto =https --tlsv1.2 -fsSLO "$base/$archive" -O "$base/SHA256SUMS"
+    gh attestation verify $archive --repo AI-Substrate/umx --signer-workflow AI-Substrate/umx/.github/workflows/release.yml
+    (Get-FileHash $archive).Hash; Select-String "  $archive$" SHA256SUMS
+
+Go on only if `gh` says the attestation verified and the two hashes printed last are the same (letter case aside).
+Then unpack that zip and put `umx-<target>\umx.exe` in a folder on your `PATH`, or run `install.ps1` as below, which
+downloads and checks the same release again.
+
+`irm ... | iex` runs `install.ps1` as it downloads it, before anything is checked: it rests on https and on the
+release's files being immutable once published. To check `install.ps1` first, download it and the release's
+`SHA256SUMS` into a new folder, then check `SHA256SUMS`' build attestation with the GitHub CLI (`gh`, signed in). In
+PowerShell:
+
+    $version = '0.1.0'
+    $base = "https://github.com/AI-Substrate/umx/releases/download/v$version"
+    Set-Location (New-Item -ItemType Directory (Join-Path $env:TEMP "umx-$(Get-Random)"))
+    Invoke-WebRequest -UseBasicParsing "$base/install.ps1" -OutFile install.ps1
+    Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile SHA256SUMS
+    gh attestation verify SHA256SUMS --repo AI-Substrate/umx --signer-workflow AI-Substrate/umx/.github/workflows/release.yml
+    (Get-FileHash install.ps1).Hash; Select-String '  install\.ps1$' SHA256SUMS
+
+Go on only if `gh` says the attestation verified and the two hashes printed last are the same (letter case aside);
+`gh release verify-asset v$version install.ps1 --repo AI-Substrate/umx` is another check. Then run the file you
+checked (add `-Wsl` for WSL), which needs no change to the execution policy:
+
+    & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $version
+
+That proves the `install.ps1` you ran is the one this repository's release workflow published. The zip it installs
+is checked against that release's `SHA256SUMS`, downloaded again: that proves integrity, not who built it. To know who
+built the `umx.exe` you run, check the zip's attestation as above and install that file.
+
+### Inside WSL 2 (-Wsl)
+
+To run umx as Linux inside WSL 2 instead, add `-Wsl`; it installs the latest release, or the `-Version` you name, into
+your default WSL distro:
+
+    & ([scriptblock]::Create((irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1))) -Wsl
+
+If umx may already be installed, check first, and ask the person before installing again (Install, above):
+`wsl ~/.local/bin/umx version --human`.
+
+What `install.ps1 -Wsl` does, in order:
 
 1. Checks a named version as install.sh does, before anything runs.
 2. Finds the default WSL distro with `wsl -l -v`, and refuses, with nothing changed, when WSL is not installed, there
@@ -65,7 +165,7 @@ What `install.ps1` does, in order:
    stops with nothing changed. That is the Install line in a WSL terminal, with `install.sh` checked first, so
    everything under Install happens inside WSL, from one release even if another is published meanwhile. Windows
    itself downloads and runs nothing else, and the version reaches WSL as an argument, never as shell text.
-4. Shows install.sh's output as it runs, and ends with install.sh's exit code. Run with `irm ... | iex`, it leaves the
+4. Shows install.sh's output as it runs, and ends with install.sh's exit code. Run as the line above, it leaves the
    PowerShell window open, sets `$LASTEXITCODE` and nothing else in that session, and ends with an error when the
    install failed.
 
@@ -83,33 +183,13 @@ WSL terminal says `umx` is not found, add the `PATH` line install.sh printed. Th
 `wsl --shutdown` in PowerShell, and open the terminal again. WSL can stop a distro, and a daemon started in it,
 after its last terminal closes: when `umx version` says the daemon is down, run what `umx doctor` names.
 
-To upgrade, run the PowerShell line again; Upgrade and Uninstall below apply inside WSL. To check provenance, do
+To upgrade, run the `-Wsl` line again; Upgrade and Uninstall below apply inside WSL. To check provenance, do
 Verify and install by hand inside WSL, with target `x86_64-unknown-linux-gnu` (or `aarch64-unknown-linux-gnu` on an
 Arm PC). In a WSL terminal you can also run the curl Install line directly; `install.ps1` only runs it for you.
 
-`irm ... | iex` runs `install.ps1` as it downloads it, before anything is checked: it rests on https and on the
-release's files being immutable once published. To check `install.ps1` first, download it and the release's
-`SHA256SUMS` into a new folder, then check `SHA256SUMS`' build attestation with the GitHub CLI (`gh`, signed in), as
-Verify and install by hand does for the archive. In PowerShell:
-
-    $version = '0.1.0'
-    $base = "https://github.com/AI-Substrate/umx/releases/download/v$version"
-    Set-Location (New-Item -ItemType Directory (Join-Path $env:TEMP "umx-$(Get-Random)"))
-    Invoke-WebRequest -UseBasicParsing "$base/install.ps1" -OutFile install.ps1
-    Invoke-WebRequest -UseBasicParsing "$base/SHA256SUMS" -OutFile SHA256SUMS
-    gh attestation verify SHA256SUMS --repo AI-Substrate/umx --signer-workflow AI-Substrate/umx/.github/workflows/release.yml
-    (Get-FileHash install.ps1).Hash; Select-String '  install\.ps1$' SHA256SUMS
-
-Go on only if `gh` says the attestation verified and the two hashes printed last are the same (letter case aside);
-`gh release verify-asset v$version install.ps1 --repo AI-Substrate/umx` is another check. Then run the file you
-checked, which needs no change to the execution policy:
-
-    & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $version
-
-That proves the `install.ps1` you ran is the one this repository's release workflow published. What it runs inside
-WSL is checked against that release's `SHA256SUMS`, downloaded again inside WSL: `install.sh` by `install.ps1`, then
-the archive by `install.sh` (What the one line checks, below). That proves integrity, not who built it; to know who
-built the umx you run, Verify and install by hand inside WSL.
+To check `install.ps1` first, see Verify on Windows, above; inside WSL, `install.sh` and the archive are checked
+against that release's `SHA256SUMS` downloaded again inside WSL. To know who built the umx you run, Verify and install
+by hand inside WSL.
 
 ## What the one line checks
 
@@ -174,13 +254,14 @@ service runs another umx binary: see Upgrade.
 
 The script ends with `Run these next`. Run each line it prints. Later, `umx doctor` prints the same:
 
-- `umx daemon install`: installs the daemon as a per-user service (launchd on macOS, systemd on Linux) that starts at
-  login and comes back if it crashes. Printed only when no service is installed.
+- `umx daemon install`: installs the daemon as a per-user service (launchd on macOS, systemd on Linux, the HKCU Run
+  key on Windows) that starts at login and, on macOS and Linux, comes back if it crashes. Printed only when no
+  service is installed.
 - `npx skills@1.7.6 add AI-Substrate/umx#<commit> --skill umx -g --agent '*' -y`: installs the /umx skill for every
   agent harness, pinned to the commit this umx was built from (it needs Node.js with `npx`). Run the line as printed,
   never one you typed: an unpinned line installs a skill that may not match this umx.
-- `umx agents-start-here`: what umx is and how agents use it. Agents: `export UMX_OUTPUT=json` first, read it, and
-  follow it.
+- `umx agents-start-here`: what umx is and how agents use it. Agents: `export UMX_OUTPUT=json` first (in
+  PowerShell, `$env:UMX_OUTPUT = 'json'`), read it, and follow it.
 
 Check it worked:
 

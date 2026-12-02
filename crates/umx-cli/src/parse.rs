@@ -779,17 +779,28 @@ fn absolute(path: &str, cwd: &Path) -> String {
     } else {
         cwd.join(path)
     };
-    let mut out = PathBuf::from("/");
+    // The root is kept, `/` or a Windows drive's `C:/`; `..` never climbs above it.
+    let mut out = PathBuf::new();
     for c in joined.components() {
         match c {
+            Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
             Component::ParentDir => {
                 out.pop();
             }
             Component::Normal(p) => out.push(p),
-            _ => {}
+            Component::CurDir => {}
         }
     }
-    out.to_string_lossy().into_owned()
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    let out = out.to_string_lossy().into_owned();
+    // Windows: one separator, as umx keeps graph folders (`C:/Users/me/g`).
+    if cfg!(windows) {
+        out.replace('\\', "/")
+    } else {
+        out
+    }
 }
 
 /// A duration such as `500ms`, `90s`, `30m` or `2h`, in ms; a bare `0` is zero.
@@ -2414,6 +2425,22 @@ impl With for Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_paths_keep_their_root() {
+        assert_eq!(absolute("../../..", Path::new("/work/a")), "/");
+        assert_eq!(absolute("g/./h", Path::new("/work")), "/work/g/h");
+        #[cfg(windows)]
+        {
+            // The drive stays: losing it made `graph new C:/...` a path outside every root.
+            assert_eq!(
+                absolute("C:/Users/me/g", Path::new(r"D:\work")),
+                "C:/Users/me/g"
+            );
+            assert_eq!(absolute("g", Path::new(r"C:\work")), "C:/work/g");
+            assert_eq!(absolute(r"..\..\..", Path::new(r"C:\work")), "C:/");
+        }
+    }
 
     #[test]
     fn rule_set_commands_take_one_named_file_or_set_and_no_row_flags() {

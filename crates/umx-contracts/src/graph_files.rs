@@ -294,6 +294,10 @@ pub fn gf_c40_rule_set_path_stamps_are_body_independent<P: SetHarness, G>(
 pub fn gf_c41_rule_set_links_never_follow_the_target<P: SetHarness + FindHarness, G>(
     factory: impl Fn() -> (P, GraphDir, G),
 ) {
+    // Unix only: it makes a symlink (needs Developer Mode or admin); Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, root, _guard) = factory();
     let (g, outside) = (dir(&root, "g"), dir(&root, "outside"));
     let file = FileRef::RuleSet(RuleSetFile::new("kit").unwrap());
@@ -1272,6 +1276,10 @@ pub fn gf_c31_a_change_since_the_stamps_refuses_the_set<P: SetHarness, G>(
         put(shard(), b"s1\n"),
     ];
     for (i, (what, change)) in outside.iter().enumerate() {
+        // Making a symlink needs Developer Mode or admin on Windows.
+        if cfg!(windows) && *what == "a symlink" {
+            continue;
+        }
         for (j, set) in [one, several].into_iter().enumerate() {
             let g = dir(&root, &format!("g{i}-{j}"));
             old_state(&port, &g);
@@ -1716,6 +1724,10 @@ pub fn gf_f1_finds_graphs_sorted_and_never_inside_one<P: FindHarness, G>(
 pub fn gf_f2_never_follows_a_symlinked_folder<P: FindHarness, G>(
     factory: impl Fn() -> (P, GraphDir, G),
 ) {
+    // Unix only: it makes a symlink (needs Developer Mode or admin); Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, root, _guard) = factory();
     let w = dir(&root, "w");
     port.make_graph(&dir(&w, "real/g"), b"{}");
@@ -1870,6 +1882,10 @@ pub fn gf_f13_relocate_never_leaves_the_roots<P: FindHarness, G>(
 pub fn gf_f14_relocate_refuses_a_symlinked_folder<P: FindHarness, G>(
     factory: impl Fn() -> (P, GraphDir, G),
 ) {
+    // Unix only: it makes a symlink (needs Developer Mode or admin); Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, root, _guard) = factory();
     let (real, link) = (root.join("real").unwrap(), root.join("link").unwrap());
     port.make_graph(&real, MOVED);
@@ -1926,6 +1942,10 @@ pub fn gf_f16_relocate_across_file_systems_moves_nothing<P: FindHarness, G>(
 pub fn gf_f17_relocate_carries_everything_inside<P: FindHarness, G>(
     factory: impl Fn() -> (P, GraphDir, G),
 ) {
+    // Unix only: it makes a symlink (needs Developer Mode or admin); Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, root, _guard) = factory();
     let (from, to) = (root.join("a").unwrap(), root.join("b").unwrap());
     port.make_graph(&from, MOVED);
@@ -2040,6 +2060,10 @@ pub fn gf_f9_a_creation_cut_short_is_a_pending_graph_with_no_json<P: FindHarness
 pub fn gf_f10_a_folder_the_walk_cannot_list_is_counted_and_peek_refuses<P: FindHarness, G>(
     factory: impl Fn() -> (P, GraphDir, G),
 ) {
+    // Unix only: it shuts a folder with mode 000; Windows files inherit the profile ACL (ruling 7).
+    if cfg!(windows) {
+        return;
+    }
     let (port, root, _guard) = factory();
     let w = dir(&root, "w");
     port.make_graph(&dir(&w, "open"), b"{}");

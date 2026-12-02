@@ -1,21 +1,25 @@
-//! umx-daemon: serves umx-protocol over an owner-only Unix socket (blueprint 001, c-daemon).
+//! umx-daemon: serves umx-protocol over an owner-only Unix socket, or an owner-only named pipe on Windows, both
+//! through umx-conn (blueprint 001, c-daemon).
 //!
 //! std only: a blocking accept and one thread per connection, so an idle daemon sleeps in the kernel
 //! and uses no CPU (k-1, req-06). There is no TCP or UDP listener anywhere (req-45, SEC-1).
 
 use fair::FairLock;
-use std::fs::{self, DirBuilder, Metadata, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::{DirBuilder, Metadata, Permissions};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::ops::ControlFlow;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use umx_conn::{Listener, Stream};
 
 mod doctor;
 mod embed_worker;
@@ -56,7 +60,7 @@ mod verbs;
 pub use doctor::{Skill, doctor};
 pub use models::models_fetch;
 pub use restart::restart;
-pub use service::{install, service, service_status, uninstall};
+pub use service::{install, service, service_detach, service_status, uninstall};
 pub use umx_compose::Config;
 use umx_protocol::{
     Build, CANDIDATE_ID, CANDIDATE_TITLE, Code, Envelope, Fill, Issue, MAX_FRAME, MAX_REPLY, Op,
@@ -64,6 +68,7 @@ use umx_protocol::{
 };
 
 /// macOS `sockaddr_un.sun_path` is 104 bytes, including the trailing NUL.
+#[cfg(unix)]
 const SUN_PATH_MAX: usize = 104;
 
 /// How long `daemon start` waits for an already-running daemon to say its pid.
@@ -96,7 +101,7 @@ const READ_LIMITS: ReadLimits = ReadLimits {
 /// change one, look at the other two.
 pub(crate) const READ_SLICE: Duration = Duration::from_millis(250);
 
-/// A socket read that can be given a timeout: a UnixStream, or a stand-in in tests.
+/// A socket read that can be given a timeout: a Stream, or a stand-in in tests.
 pub(crate) trait TimedRead: Read {
     /// Sets the read timeout. macOS refuses it (EINVAL) once the peer has closed both ways; the data and the end are
     /// then already there, nothing more can arrive to be missed, and the read returns at once, so a failure is not
@@ -104,7 +109,7 @@ pub(crate) trait TimedRead: Read {
     fn arm(&mut self, wait: Duration);
 }
 
-impl TimedRead for UnixStream {
+impl TimedRead for Stream {
     fn arm(&mut self, wait: Duration) {
         let _ = self.set_read_timeout(Some(wait));
     }
@@ -156,11 +161,14 @@ fn read_request(stream: &mut impl TimedRead, limits: ReadLimits) -> Result<Vec<u
     }
 }
 
+#[cfg(unix)]
 const TOO_LONG: &str = "the path is over the 104-byte limit; set UMX_HOME to a shorter path";
 const NOT_OWNER_ONLY: &str =
     "the run directory is open to other users or is not a plain directory; chmod 700 it";
+#[cfg(unix)]
 const NOT_YOURS: &str =
     "the run directory belongs to another user; remove it or set UMX_HOME to a folder you own";
+#[cfg(unix)]
 const NOT_A_SOCKET: &str = "something that is not a socket is at the socket path";
 
 /// How this daemon starts itself again for `umx daemon restart` (F46): the binary path, resolved once when the
@@ -189,7 +197,7 @@ pub fn start(
     let daemon = Arc::new(daemon);
     let mut started = Envelope::ok(
         "daemon start",
-        json!({ "pid": std::process::id(), "socket": daemon.socket, "version": daemon.build }),
+        json!({ "pid": std::process::id(), "socket": umx_conn::endpoint(Path::new(&daemon.socket)), "version": daemon.build }),
     );
     if let Some(closed) = &daemon.config_closed {
         started = started.warn(verbs::issue(
@@ -255,15 +263,16 @@ const QUIESCE: Duration = Duration::from_secs(1);
 /// it runs on a thread the restart can abandon at its deadline; std opens that socket with SOCK_CLOEXEC, atomically,
 /// so an abandoned connect never reaches the new image. On macOS a full backlog refuses at once, but std sets
 /// FD_CLOEXEC in a second step after socket(2), so the connect stays on the calling thread, which execs only after it
-/// has returned and the stream is dropped (review R137-B1).
+/// has returned and the stream is dropped (review R137-B1). On Windows a connect waits while every pipe instance is
+/// busy, and its handle is never inherited (there is no exec), so it runs on a thread as on Linux.
 fn wake_accept(socket: &Path) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let socket = socket.to_path_buf();
-        std::thread::spawn(move || drop(UnixStream::connect(socket)));
+        std::thread::spawn(move || drop(Stream::connect(&socket)));
     }
-    #[cfg(not(target_os = "linux"))]
-    drop(UnixStream::connect(socket));
+    #[cfg(not(any(target_os = "linux", windows)))]
+    drop(Stream::connect(socket));
 }
 
 /// One connection's place in `in_flight`, given back when it drops, a panic in `serve` included.
@@ -294,14 +303,9 @@ fn admit(in_flight: &Arc<AtomicUsize>, slots: Slots) -> Admit {
 }
 
 /// Serves every connection on `listener`, at most `slots` at once; `in_flight` counts them.
-fn accept(
-    daemon: &Arc<Daemon>,
-    listener: UnixListener,
-    slots: Slots,
-    in_flight: &Arc<AtomicUsize>,
-) {
+fn accept(daemon: &Arc<Daemon>, listener: Listener, slots: Slots, in_flight: &Arc<AtomicUsize>) {
     loop {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok(stream) = listener.accept() else {
             continue;
         };
         // F64: a restart is replacing the process. On macOS, std's accept sets FD_CLOEXEC only after accept(2), so a
@@ -342,7 +346,7 @@ fn accept(
 }
 
 /// Answers `daemon_busy` without reading the request (reading could wait on the very client that is stalling).
-fn refuse(mut stream: UnixStream) {
+fn refuse(mut stream: Stream) {
     let bytes = busy("unknown").to_json();
     write_reply(
         &mut stream,
@@ -352,13 +356,13 @@ fn refuse(mut stream: UnixStream) {
     let _ = stream.shutdown(Shutdown::Write);
 }
 
-/// A socket write that can be given a timeout: a UnixStream, or a stand-in in tests.
+/// A socket write that can be given a timeout: a Stream, or a stand-in in tests.
 pub(crate) trait TimedWrite: Write {
     /// Sets the write timeout; a failure is not an error (the write then fails or completes at once).
     fn arm_write(&mut self, wait: Duration);
 }
 
-impl TimedWrite for UnixStream {
+impl TimedWrite for Stream {
     fn arm_write(&mut self, wait: Duration) {
         let _ = self.set_write_timeout(Some(wait));
     }
@@ -400,7 +404,8 @@ pub(crate) fn internal(code: &'static str) -> Issue {
     Issue::fill(Code::Internal, &[("code", Fill::word(code))])
 }
 
-fn bind(config: &Config) -> Result<UnixListener, Issue> {
+#[cfg(unix)]
+fn bind(config: &Config) -> Result<Listener, Issue> {
     let socket = &config.socket;
     let unavailable = |cause: Fill| {
         Issue::fill(Code::SocketUnavailable, &[("cause", cause)])
@@ -414,7 +419,7 @@ fn bind(config: &Config) -> Result<UnixListener, Issue> {
         if !meta.file_type().is_socket() {
             return Err(unavailable(Fill::word(NOT_A_SOCKET)));
         }
-        if let Ok(stream) = UnixStream::connect(socket) {
+        if let Ok(stream) = Stream::connect(socket) {
             let pid = running_pid(stream).map_or(Fill::word("unknown"), Fill::count);
             return Err(Issue::fill(Code::DaemonAlreadyRunning, &[("pid", pid)])
                 .with_subject(socket.display().to_string()));
@@ -423,14 +428,49 @@ fn bind(config: &Config) -> Result<UnixListener, Issue> {
         fs::remove_file(socket).map_err(|e| unavailable(Fill::os_error(&e)))?;
     }
     // The run dir is already 0700, so nobody else can reach the socket before the chmod below.
-    let listener = UnixListener::bind(socket).map_err(|e| unavailable(Fill::os_error(&e)))?;
+    let listener = Listener::bind(socket).map_err(|e| unavailable(Fill::os_error(&e)))?;
     fs::set_permissions(socket, Permissions::from_mode(0o600))
         .map_err(|e| unavailable(Fill::os_error(&e)))?;
     Ok(listener)
 }
 
+/// How long a Windows start waits for the pipe name to come free: a restarting daemon's last connections can hold
+/// it for a moment after its listener is gone.
+#[cfg(windows)]
+const NAME_FREE_WAIT: Duration = Duration::from_secs(5);
+
+/// Windows: the socket path names an owner-only pipe (umx-conn), so there is no file to check, remove or chmod. The
+/// first-instance flag makes a second daemon's bind fail; if a daemon answers there, it is the one running.
+#[cfg(windows)]
+fn bind(config: &Config) -> Result<Listener, Issue> {
+    let socket = &config.socket;
+    let unavailable = |cause: Fill| {
+        Issue::fill(Code::SocketUnavailable, &[("cause", cause)])
+            .with_subject(umx_conn::endpoint(socket))
+    };
+    owner_only_dir(&config.run_dir, config.uid).map_err(|cause| unavailable(Fill::word(cause)))?;
+    let give_up = Instant::now() + NAME_FREE_WAIT;
+    loop {
+        match Listener::bind(socket) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if let Ok(stream) = Stream::connect(socket) {
+                    let pid = running_pid(stream).map_or(Fill::word("unknown"), Fill::count);
+                    return Err(Issue::fill(Code::DaemonAlreadyRunning, &[("pid", pid)])
+                        .with_subject(umx_conn::endpoint(socket)));
+                }
+                if Instant::now() >= give_up {
+                    return Err(unavailable(Fill::os_error(&e)));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(unavailable(Fill::os_error(&e))),
+        }
+    }
+}
+
 /// Asks the daemon on the other end of `stream` for its pid, within [`READ_TIMEOUT`].
-fn running_pid(mut stream: UnixStream) -> Option<u64> {
+fn running_pid(mut stream: Stream) -> Option<u64> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let unknown = Build {
         version: String::new(),
@@ -485,6 +525,7 @@ pub(crate) fn read_until_end(stream: &mut impl TimedRead, deadline: Instant) -> 
 
 /// Creates `dir` as 0700, or accepts an existing plain directory owned by this user with no group or other bits.
 /// The error is the cause to report.
+#[cfg(unix)]
 fn owner_only_dir(dir: &Path, uid: Option<u32>) -> Result<(), &'static str> {
     if fs::symlink_metadata(dir).is_err() {
         DirBuilder::new()
@@ -497,6 +538,18 @@ fn owner_only_dir(dir: &Path, uid: Option<u32>) -> Result<(), &'static str> {
     owner_only(&meta, uid.ok_or(NOT_YOURS)?)
 }
 
+/// Windows: the folder inherits the user profile's ACL (only the user, SYSTEM and administrators), so it is only
+/// created; the pipe itself is owner-only.
+#[cfg(windows)]
+fn owner_only_dir(dir: &Path, _uid: Option<u32>) -> Result<(), &'static str> {
+    fs::create_dir_all(dir).map_err(|_| NOT_OWNER_ONLY)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        _ => Err(NOT_OWNER_ONLY),
+    }
+}
+
+#[cfg(unix)]
 fn owner_only(meta: &Metadata, uid: u32) -> Result<(), &'static str> {
     if !meta.is_dir() || meta.mode() & 0o077 != 0 {
         Err(NOT_OWNER_ONLY)
@@ -1774,7 +1827,7 @@ impl Daemon {
     }
 
     /// Serves one connection. In the lane (`lane`), only a lifecycle request runs; anything else is `daemon_busy`.
-    fn serve(&self, mut stream: UnixStream, limits: ReadLimits, lane: bool) {
+    fn serve(&self, mut stream: Stream, limits: ReadLimits, lane: bool) {
         let accepted = Instant::now();
         let mut view_reply = None;
         let reply = match read_request(&mut stream, limits) {
@@ -1852,12 +1905,32 @@ impl Daemon {
     /// opens them, so the new process inherits none; a client still connected sees end of stream. A pending embed
     /// round is dropped; the next load finds and queues those nodes again.
     fn relaunch(&self) -> ! {
-        use std::os::unix::process::CommandExt;
         let Some(r) = &self.relaunch else {
             eprintln!("umx daemon restart: this daemon cannot start itself again");
             self.exit(1);
         };
-        let err = std::process::Command::new(&r.exe).args(&r.args).exec();
+        #[cfg(unix)]
+        let err = {
+            use std::os::unix::process::CommandExt;
+            std::process::Command::new(&r.exe).args(&r.args).exec()
+        };
+        // Windows has no exec: the new daemon is a new process (a new pid) on the same log, with no console, and
+        // this one ends. Its bind waits for the pipe name to come free (NAME_FREE_WAIT).
+        #[cfg(windows)]
+        let err = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            match std::process::Command::new(&r.exe)
+                .args(&r.args)
+                .stdin(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+                .spawn()
+            {
+                Ok(_) => self.exit(0),
+                Err(e) => e,
+            }
+        };
         eprintln!(
             "umx daemon restart: could not start {} again: {err}",
             r.exe.display()
@@ -2798,7 +2871,7 @@ impl Daemon {
             "writer": if writer_ok { "ok" } else { "failed" },
             "pid": std::process::id(),
             "version": self.build,
-            "socket": self.socket,
+            "socket": umx_conn::endpoint(Path::new(&self.socket)),
             "uptime_s": self.started.elapsed().as_secs(),
             "started_ms": self.started_ms,
             "mode": self.mode,
@@ -2908,7 +2981,7 @@ mod tests {
     /// to its end. Linux then resets the stream after the reply instead of ending it, every time: no thread, no timing.
     #[test]
     fn a_reply_from_a_peer_that_never_read_the_request_is_kept() {
-        let (mut client, mut daemon) = UnixStream::pair().unwrap();
+        let (mut client, mut daemon) = Stream::pair().unwrap();
         client.write_all(b"request").unwrap();
         daemon.write_all(b"{}").unwrap();
         drop(daemon);
@@ -3033,7 +3106,7 @@ mod tests {
     /// A real socket's read end that keeps, for F237, the instant each read's slice ran out (WouldBlock or TimedOut),
     /// how many bytes it has read, whether a read is under way, and the longest timeout armed.
     struct Watched {
-        inner: UnixStream,
+        inner: Stream,
         ran_out: Vec<Instant>,
         read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         reading: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -3087,7 +3160,7 @@ mod tests {
         end: End,
     ) -> (Result<usize, &'static str>, Watched, Instant, Instant) {
         use std::sync::atomic::Ordering::SeqCst;
-        let (server, mut client) = UnixStream::pair().unwrap();
+        let (server, mut client) = Stream::pair().unwrap();
         let mut stream = Watched {
             inner: server,
             ran_out: Vec::new(),
@@ -3188,9 +3261,9 @@ mod tests {
 
     /// Runs `client` on one end of a socket pair and reads a request from the other with [`TEST_LIMITS`].
     fn read_from(
-        client: impl FnOnce(UnixStream) + Send + 'static,
+        client: impl FnOnce(Stream) + Send + 'static,
     ) -> (Result<Vec<u8>, &'static str>, Duration) {
-        let (mut server, peer) = UnixStream::pair().unwrap();
+        let (mut server, peer) = Stream::pair().unwrap();
         let writer = std::thread::spawn(move || client(peer));
         let started = Instant::now();
         let got = read_request(&mut server, TEST_LIMITS);
@@ -3200,7 +3273,7 @@ mod tests {
         (got, took)
     }
 
-    fn send_then_close(mut s: UnixStream, chunks: &[&[u8]], gap: Duration) {
+    fn send_then_close(mut s: Stream, chunks: &[&[u8]], gap: Duration) {
         for chunk in chunks {
             std::thread::sleep(gap);
             let _ = s.write_all(chunk);
@@ -3228,7 +3301,7 @@ mod tests {
     fn a_client_that_wrote_and_closed_before_the_read_is_served() {
         // The whole request is in the socket and the peer is gone before the daemon reads (a fast client on a busy
         // daemon); macOS then refuses to set a read timeout, which must not fail the request.
-        let (mut server, mut peer) = UnixStream::pair().unwrap();
+        let (mut server, mut peer) = Stream::pair().unwrap();
         peer.write_all(b"{\"a\":1}").unwrap();
         drop(peer);
         assert_eq!(
@@ -3302,10 +3375,13 @@ mod tests {
         assert!(!ran);
     }
 
+    #[cfg(unix)]
     fn this_uid() -> Option<u32> {
         Config::at(std::path::PathBuf::from("/"), None).uid
     }
 
+    // Unix only: Windows folders inherit the profile's ACL (no mode bits or uid to check); the pipe is owner-only.
+    #[cfg(unix)]
     #[test]
     fn the_run_dir_must_be_owner_only_and_owned_by_this_user() {
         let root = std::path::PathBuf::from(format!("/tmp/umx-u-{}-owner", std::process::id()));
@@ -3454,7 +3530,7 @@ mod tests {
         let socket =
             std::path::PathBuf::from(format!("/tmp/umx-unit-{}-{name}.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = Listener::bind(&socket).unwrap();
         let in_flight = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&in_flight);
         let d = Arc::new(daemon());
@@ -3469,12 +3545,12 @@ mod tests {
         let socket =
             std::path::PathBuf::from(format!("/tmp/umx-unit-{}-stuck.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = Listener::bind(&socket).unwrap();
         // Fill the backlog: on Linux the next connect blocks, on macOS it is refused.
         let filling = socket.clone();
         std::thread::spawn(move || {
             let mut held = Vec::new();
-            while let Ok(s) = UnixStream::connect(&filling) {
+            while let Ok(s) = Stream::connect(&filling) {
                 held.push(s);
                 if held.len() > 8192 {
                     break;
@@ -3501,19 +3577,19 @@ mod tests {
         let socket =
             std::path::PathBuf::from(format!("/tmp/umx-unit-{}-park.sock", std::process::id()));
         let _ = fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = Listener::bind(&socket).unwrap();
         let d = Arc::new(daemon());
         let looping = Arc::clone(&d);
         std::thread::spawn(move || {
             accept(&looping, listener, SLOTS, &Arc::new(AtomicUsize::new(0)))
         });
         // Control: before the flag, a connection is accepted.
-        assert!(UnixStream::connect(&socket).is_ok());
+        assert!(Stream::connect(&socket).is_ok());
         let started = Instant::now();
         assert!(d.quiesce_accept(&socket), "no ack");
         assert!(started.elapsed() < Duration::from_secs(1));
         // The listener is gone: the socket file is still there, but nothing accepts on it.
-        assert!(UnixStream::connect(&socket).is_err());
+        assert!(Stream::connect(&socket).is_err());
         let _ = fs::remove_file(&socket);
     }
 
@@ -3531,7 +3607,7 @@ mod tests {
 
     /// Sends `request` (or nothing, for None) and reads the whole reply.
     fn send(socket: &Path, request: Option<&Request>) -> Envelope {
-        let mut stream = UnixStream::connect(socket).unwrap();
+        let mut stream = Stream::connect(socket).unwrap();
         if let Some(r) = request {
             let _ = stream.write_all(r.to_json().as_bytes());
         }
@@ -3554,9 +3630,7 @@ mod tests {
         let status = Request::new("daemon status", Vec::new(), build());
         let other = Request::new("graph list", Vec::new(), build());
         // Two stalled clients hold the serve slots, a third the lane.
-        let mut held: Vec<UnixStream> = (0..3)
-            .map(|_| UnixStream::connect(&socket).unwrap())
-            .collect();
+        let mut held: Vec<Stream> = (0..3).map(|_| Stream::connect(&socket).unwrap()).collect();
         settle(&in_flight, 3);
         // Refused without a request being read: nothing is sent at all.
         assert_eq!(code(&send(&socket, None)), "daemon_busy");
@@ -3576,7 +3650,7 @@ mod tests {
     fn a_freed_serve_slot_serves_any_request_again() {
         let (socket, in_flight) = listening("freed", Slots { serve: 1, lane: 0 });
         let other = Request::new("graph list", Vec::new(), build());
-        let held = UnixStream::connect(&socket).unwrap();
+        let held = Stream::connect(&socket).unwrap();
         settle(&in_flight, 1);
         assert_eq!(code(&send(&socket, Some(&other))), "daemon_busy");
         drop(held);

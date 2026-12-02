@@ -433,6 +433,7 @@ fn the_backend_report_follows_the_devices() {
     }
 }
 
+#[cfg(unix)]
 fn symbols(file: &std::path::Path) -> String {
     let out = std::process::Command::new("nm")
         .arg(file)
@@ -445,6 +446,7 @@ fn symbols(file: &std::path::Path) -> String {
 /// client (httplib) and model download code. Nothing here calls it, so the linker must drop it: this test binary links
 /// the adapter and llama.cpp, and its symbols must show llama.cpp (control) and none of that code. The positive
 /// control finds the same names in the built `libllama-common.a`, so a rename cannot make this pass by accident.
+#[cfg(unix)] // nm reads the symbols; MSVC keeps them in the .pdb. The Unix legs check the same llama.cpp build
 #[test]
 fn no_download_code_is_linked() {
     const BANNED: [&str; 3] = ["httplib", "common_download", "curl_easy"];
@@ -479,6 +481,7 @@ fn no_download_code_is_linked() {
 /// ws004 s19: llama.cpp's CUDA backend is linked only with the `cuda` feature. Without it this test binary (which
 /// links the adapter and llama.cpp) holds no CUDA or cuBLAS code; with it, the same names must be there, which is the
 /// positive control that the instrument can see them (run by `just check-cuda` on a machine with the toolkit).
+#[cfg(unix)] // nm reads the symbols; MSVC keeps them in the .pdb. The Unix legs check the same llama.cpp build
 #[test]
 fn cuda_code_is_linked_only_with_the_feature() {
     const CUDA: [&str; 2] = ["ggml_backend_cuda_reg", "cublas"];

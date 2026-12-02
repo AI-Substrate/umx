@@ -1379,8 +1379,14 @@ impl FakeSourceReader {
     /// Follows every link along `path`; missing parts are kept as written.
     fn resolve(&self, path: &GraphDir) -> GraphDir {
         let links = self.links.lock().unwrap();
-        let mut at = GraphDir::parse("/").expect("root");
-        for part in path.as_str().split('/').filter(|p| !p.is_empty()) {
+        // The path's own root: `/`, or a Windows drive's `C:/`.
+        let text = path.as_str();
+        let (root, rest) = match text.find('/') {
+            Some(i) if i > 0 => text.split_at(i + 1),
+            _ => ("/", text),
+        };
+        let mut at = GraphDir::parse(root).expect("root");
+        for part in rest.split('/').filter(|p| !p.is_empty()) {
             at = at.join(part).expect("a part");
             let mut hops = 0;
             while let Some(t) = links.get(&at) {
@@ -1904,7 +1910,14 @@ impl ServiceManager for FakeServiceManager {
             .map(String::as_str)
             .chain(dirs)
         {
-            if !unit_safe(path) {
+            // Windows paths as run-key.service-manager takes them: absolute, no quote or control character.
+            let safe = if cfg!(windows) {
+                umx_core::ports::is_absolute_path(path)
+                    && !path.chars().any(|c| c.is_control() || c == '"')
+            } else {
+                unit_safe(path)
+            };
+            if !safe {
                 return Err(ServiceError::BadPath(path.to_owned()));
             }
         }
@@ -2274,7 +2287,6 @@ impl ModelFetcher for FakeModelFetcher {
         models: &str,
         progress: &mut dyn FnMut(FetchProgress),
     ) -> Result<Vec<FileFetched>, FetchError> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use std::path::Path;
         for f in &source.files {
             if !model_fetcher::safe_file_name(&f.path) {
@@ -2290,7 +2302,9 @@ impl ModelFetcher for FakeModelFetcher {
             reason: e.kind().to_string(),
         };
         std::fs::create_dir_all(&folder).map_err(|e| write(&folder, e))?;
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700))
+        // Windows: the folder inherits the profile's ACL (ruling 7).
+        #[cfg(unix)]
+        std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .map_err(|e| write(&folder, e))?;
         let mut out = Vec::new();
         for f in &source.files {
@@ -2333,12 +2347,11 @@ impl ModelFetcher for FakeModelFetcher {
             }
             let temp = Path::new(&folder).join(format!(".{}.part", f.path));
             let _ = std::fs::remove_file(&temp);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .map_err(|e| write(&f.path, e))?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut file = options.open(&temp).map_err(|e| write(&f.path, e))?;
             std::io::Write::write_all(&mut file, &bytes).map_err(|e| write(&f.path, e))?;
             std::fs::rename(&temp, &target).map_err(|e| write(&f.path, e))?;
             self.downloads.fetch_add(1, Ordering::SeqCst);

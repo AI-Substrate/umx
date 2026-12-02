@@ -20,30 +20,16 @@ use umx_core::vectors::{ShardFile, ShardKind};
 
 mod config;
 mod local_state;
+mod os;
 mod source_reader;
 pub use config::{FsConfigFiles, FsSecrets};
 pub use local_state::FsLocalState;
 pub use source_reader::FsSourceReader;
 
-/// Bytes free for this user on the file system holding `path` (statvfs: available blocks times the fragment size).
+/// Bytes free for this user on the file system holding `path` (statvfs on Unix, GetDiskFreeSpaceExW on Windows).
 /// `umx models fetch` checks it against a model's size before downloading (architect, ws004 s14).
 pub fn available_bytes(path: &Path) -> std::io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "a path with a NUL byte")
-    })?;
-    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: `c` is a valid NUL-terminated path and `stat` is written by statvfs before it is read.
-    let rc = unsafe { libc::statvfs(c.as_ptr(), stat.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: statvfs returned 0, so it filled `stat`.
-    let stat = unsafe { stat.assume_init() };
-    // The field types differ by platform (f_bavail is u32 on macOS, u64 on Linux), so a cast is a no-op on some.
-    #[allow(clippy::unnecessary_cast)]
-    let (blocks, size) = (stat.f_bavail as u64, stat.f_frsize as u64);
-    Ok(blocks.saturating_mul(size))
+    os::available_bytes(path)
 }
 
 /// What the root of an installed skill is, for `umx doctor` (F111): `Ok(Some(target))` when it is a link (the
@@ -74,13 +60,8 @@ pub fn skill_file(path: &Path, cap: u64) -> Option<Vec<u8>> {
 /// files (a link, FIFO, socket or device), or holds more than `budget` entries: the listing stops at the first one
 /// over (R230 B1), so a huge folder is never enumerated or kept in full.
 pub fn skill_folder(dir: &Path, budget: usize) -> std::io::Result<Vec<(String, bool)>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let refused = |what: &str| std::io::Error::new(ErrorKind::InvalidData, what.to_owned());
-    let handle = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
-        .open(dir)?;
-    let held = handle.metadata()?;
+    let (_handle, held) = os::hold_folder(dir)?;
     if !held.is_dir() {
         return Err(refused("not a folder"));
     }
@@ -105,7 +86,7 @@ pub fn skill_folder(dir: &Path, budget: usize) -> std::io::Result<Vec<(String, b
         entries.push((name, kind.is_dir()));
     }
     let now = fs::symlink_metadata(dir)?;
-    if (now.dev(), now.ino()) != (held.dev(), held.ino()) || now.file_type().is_symlink() {
+    if os::file_id(&now) != os::file_id(&held) || now.file_type().is_symlink() {
         return Err(refused("the folder changed while it was listed"));
     }
     Ok(entries)
@@ -115,12 +96,7 @@ pub fn skill_folder(dir: &Path, budget: usize) -> std::io::Result<Vec<(String, b
 /// `Other`), from a folder opened with O_NOFOLLOW and O_DIRECTORY that is still the same folder (device and inode)
 /// once listed. Err when the folder is a link or not a folder, or changes while listed.
 fn list_folder(dir: &Path) -> std::io::Result<Vec<(String, EntryKind)>> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let handle = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
-        .open(dir)?;
-    let held = handle.metadata()?;
+    let (_handle, held) = os::hold_folder(dir)?;
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -141,7 +117,7 @@ fn list_folder(dir: &Path) -> std::io::Result<Vec<(String, EntryKind)>> {
         entries.push((name, kind));
     }
     let now = fs::symlink_metadata(dir)?;
-    if (now.dev(), now.ino()) != (held.dev(), held.ino()) || now.file_type().is_symlink() {
+    if os::file_id(&now) != os::file_id(&held) || now.file_type().is_symlink() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
             "the folder changed while it was listed",
@@ -163,15 +139,21 @@ fn found_graph_json(folder: &Path) -> Option<Vec<u8>> {
 /// `<folder>/.models.lock` (0600, never through a symlink) and takes an exclusive lock on it, waiting for a holder.
 /// Dropping the returned file unlocks (architect ruling 2026-11-10, ws004 s14 and s16).
 pub fn models_folder_lock(folder: &Path) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(folder.join(".models.lock"))?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    os::create_mode(&mut options, 0o600);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    #[cfg(windows)]
+    os::no_follow(&mut options, false);
+    let file = options.open(folder.join(".models.lock"))?;
+    #[cfg(windows)]
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "the models lock is a link",
+        ));
+    }
     file.lock()?;
     Ok(file)
 }
@@ -360,17 +342,16 @@ pub(crate) fn read_capped(
     after_check: impl FnOnce(),
 ) -> std::io::Result<(Body, u64)> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let opened = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path);
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    os::no_follow(&mut options, false);
+    let opened = options.open(path);
     let handle = match opened {
         Ok(h) => h,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok((Body::Absent, 0));
         }
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok((Body::Symlink, 0)),
+        Err(e) if os::is_link_refusal(&e) => return Ok((Body::Symlink, 0)),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
             return match denied() {
                 Some(reason) => Ok((Body::Refused(reason), 0)),
@@ -384,6 +365,10 @@ pub(crate) fn read_capped(
         tests::run_hook(&tests::AFTER_OPEN, folder);
     }
     let meta = handle.metadata()?;
+    // Only on Windows: a Unix open never follows or opens a link.
+    if meta.file_type().is_symlink() {
+        return Ok((Body::Symlink, 0));
+    }
     if !meta.is_file() {
         return Ok((Body::NotRegular, 0));
     }
@@ -425,7 +410,7 @@ pub(crate) fn sync_folder(folder: &Path) -> std::io::Result<()> {
     if tests::fault(&tests::Fault::Sync(folder.to_path_buf())) {
         return Err(std::io::Error::other("planted folder sync failure"));
     }
-    fs::File::open(folder)?.sync_all()?;
+    os::sync_folder(folder)?;
     #[cfg(test)]
     tests::note(tests::Event::DirSynced(folder.to_path_buf()));
     Ok(())
@@ -445,7 +430,7 @@ pub(crate) fn sync_temp(file: &fs::File, _path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(from, to)?;
+    os::rename(from, to)?;
     #[cfg(test)]
     tests::note(tests::Event::Renamed(from.to_path_buf(), to.to_path_buf()));
     Ok(())
@@ -454,7 +439,6 @@ pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Creates `path` and any missing folder above it (each with `mode`, before the umask), one at a time from the
 /// top. It syncs nothing: [`names_durable`] makes their names durable before a write says Durable.
 pub(crate) fn make_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let mut missing = Vec::new();
     let mut at = Some(path);
     while let Some(p) = at {
@@ -465,7 +449,9 @@ pub(crate) fn make_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
         at = p.parent();
     }
     for dir in missing.into_iter().rev() {
-        if let Err(e) = fs::DirBuilder::new().mode(mode).create(&dir)
+        let mut builder = fs::DirBuilder::new();
+        os::dir_mode(&mut builder, mode);
+        if let Err(e) = builder.create(&dir)
             && e.kind() != ErrorKind::AlreadyExists
         {
             return Err(e);
@@ -485,7 +471,6 @@ pub(crate) type Durable = Mutex<BTreeMap<PathBuf, u64>>;
 /// Existence is never proof: a folder made by a write that failed, by an earlier process, or by anyone else is
 /// not in the set until a sync for it succeeds, so a failed sync is tried again by the next write (R1-F1).
 pub(crate) fn names_durable(durable: &Durable, from: &Path, top: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
     #[cfg(test)]
     if tests::planted(tests::Plant::NamesForgotten) {
         return Ok(());
@@ -493,7 +478,7 @@ pub(crate) fn names_durable(durable: &Durable, from: &Path, top: &Path) -> std::
     let mut synced = durable.lock().unwrap_or_else(|e| e.into_inner());
     for dir in from.ancestors() {
         let Some(above) = dir.parent() else { break };
-        let ino = fs::symlink_metadata(dir)?.ino();
+        let ino = os::file_id(&fs::symlink_metadata(dir)?).1;
         if synced.get(dir) != Some(&ino) {
             sync_folder(above)?;
             synced.insert(dir.to_path_buf(), ino);
@@ -608,21 +593,19 @@ impl FsGraphFiles {
     /// this user, with no group or other bits. If it is not, the instance has no roots, so it refuses every call
     /// (`OutsideRoots`) and no secured vector is written anywhere; the reason is returned.
     pub fn vector_cache(root: &Path) -> (FsGraphFiles, Option<&'static str>) {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         if fs::symlink_metadata(root).is_err() {
-            let _ = fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(root);
+            let mut builder = fs::DirBuilder::new();
+            os::dir_mode(builder.recursive(true), 0o700);
+            let _ = builder.create(root);
         }
         let refused = match fs::symlink_metadata(root) {
             Err(_) => Some("the vector cache folder cannot be created"),
             Ok(m) if m.file_type().is_symlink() => Some("the vector cache folder is a symlink"),
             Ok(m) if !m.is_dir() => Some("the vector cache path is not a folder"),
-            Ok(m) if m.uid() != config::current_uid() => {
+            Ok(m) if os::uid(&m) != os::current_uid() => {
                 Some("the vector cache folder belongs to another user")
             }
-            Ok(m) if m.mode() & 0o077 != 0 => {
+            Ok(m) if os::mode(&m) & 0o077 != 0 => {
                 Some("the vector cache folder is open to other users (chmod 700 it)")
             }
             Ok(_) => None,
@@ -1384,58 +1367,10 @@ fn io_error(op: &str, file: Option<GraphFile>, e: std::io::Error) -> FilesError 
     FilesError::io(format!("{op} {name}: {}", e.kind()))
 }
 
-/// rename(2) that never replaces what is at `to`, in one call, so a folder made there after the checks is refused,
-/// never replaced (review R24): `renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)` on Linux.
-/// Ok(false) when this system or file system has no such rename.
-fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<bool> {
-    use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
-    #[cfg(target_os = "macos")]
-    // SAFETY: both are NUL-terminated paths that live past the call.
-    let rc = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(target_os = "linux")]
-    // SAFETY: as above; AT_FDCWD makes both paths relative to the working folder, as rename(2) does.
-    let rc = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let rc: i32 = {
-        let _ = (&from, &to);
-        return Ok(false);
-    };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let e = std::io::Error::last_os_error();
-    match e.raw_os_error() {
-        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS) => Ok(false),
-        _ => Err(e),
-    }
-}
-
-/// The F144 stamp of a file's metadata: (device, inode, size, mtime ns, ctime ns), the Unix parts. A rename or a
-/// touch moves ctime, so a file replaced by one with the same bytes and times still differs.
+/// The F144 stamp of a file's metadata ([`os::stamp_parts`]). A rename or a touch changes it, so a file replaced by
+/// one with the same bytes and times still differs.
 fn stamp_of(meta: &fs::Metadata) -> FileStamp {
-    use std::os::unix::fs::MetadataExt;
-    let ns = |secs: i64, nsec: i64| {
-        (secs as u64)
-            .wrapping_mul(1_000_000_000)
-            .wrapping_add(nsec as u64)
-    };
-    FileStamp::from_parts([
-        meta.dev(),
-        meta.ino(),
-        meta.size(),
-        ns(meta.mtime(), meta.mtime_nsec()),
-        ns(meta.ctime(), meta.ctime_nsec()),
-    ])
+    FileStamp::from_parts(os::stamp_parts(meta))
 }
 
 impl GraphFiles for FsGraphFiles {
@@ -1474,7 +1409,7 @@ impl GraphFiles for FsGraphFiles {
         if let Some(made) = self.before_relocate.lock().unwrap().take() {
             made(&target);
         }
-        let renamed = match rename_exclusive(&source, &target) {
+        let renamed = match os::rename_exclusive(&source, &target) {
             Ok(true) => Ok(()),
             // A file system with no exclusive rename: the checks above are all there is.
             Ok(false) => fs::rename(&source, &target),
@@ -1488,7 +1423,7 @@ impl GraphFiles for FsGraphFiles {
             }
             Err(e)
                 if e.kind() == ErrorKind::AlreadyExists
-                    || e.raw_os_error() == Some(libc::ENOTEMPTY) =>
+                    || e.kind() == ErrorKind::DirectoryNotEmpty =>
             {
                 Err(FilesError::Invalid(RELOCATE_TARGET_EXISTS))
             }
@@ -1712,7 +1647,6 @@ impl GraphFiles for FsGraphFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, mpsc};
     use std::time::Duration;
     use umx_core::setup::GraphFilesSetup;
 
@@ -1736,13 +1670,17 @@ mod tests {
         );
         drop(held);
         assert!(std::thread::spawn(try_other).join().unwrap().is_ok());
-        let link = dir.join("link");
-        std::fs::create_dir_all(&link).unwrap();
-        std::os::unix::fs::symlink(dir.join("elsewhere"), link.join(".models.lock")).unwrap();
-        assert!(
-            models_folder_lock(&link).is_err(),
-            "a symlinked lock file is refused"
-        );
+        // Unix only: making a symlink needs Developer Mode or admin on Windows.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::fs::create_dir_all(&link).unwrap();
+            std::os::unix::fs::symlink(dir.join("elsewhere"), link.join(".models.lock")).unwrap();
+            assert!(
+                models_folder_lock(&link).is_err(),
+                "a symlinked lock file is refused"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2314,12 +2252,14 @@ mod tests {
         armed.push((folder.to_path_buf(), Box::new(callback)));
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     /// The reviewer's witness for R54-1 (round 1). Set A commits (its marker is synced) and then fails a
     /// rename, so it returns NotSynced and leaves its marker for the next call to finish. Set B, queued behind A,
     /// must run that recovery before writing its own marker, or A's committed node change is lost.
     #[test]
     fn reviewer_queued_write_must_recover_a_prior_committed_set() {
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, mpsc};
         let (files, root, _temp) = graph_files();
         let files = Arc::new(files);
         let g = root.join("g").unwrap();
@@ -2484,7 +2424,10 @@ mod tests {
                 folder.join(format!("{}.real", file.file_name())),
             );
             fs::rename(&path, &real).unwrap();
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&real, &path).unwrap();
+            #[cfg(windows)]
+            unreachable!("Unix only: the clauses that swap in a link skip Windows");
         }
         fn change_during_next_read(&self, dir: &GraphDir, file: GraphFile, bytes: &[u8]) {
             let folder = self.check(dir).unwrap();
@@ -2554,7 +2497,10 @@ mod tests {
             fs::create_dir_all(Path::new(dir.as_str()).join(".git")).unwrap();
         }
         fn make_link(&self, link: &GraphDir, target: &GraphDir) {
+            #[cfg(unix)]
             std::os::unix::fs::symlink(target.as_str(), link.as_str()).unwrap();
+            #[cfg(windows)]
+            unreachable!("Unix only: the clauses that make links skip Windows {link} {target}");
         }
         fn make_pending(&self, dir: &GraphDir) {
             let at = Path::new(dir.as_str());
@@ -2562,9 +2508,14 @@ mod tests {
             fs::write(at.join(MARKER), b"{}\n").unwrap();
         }
         fn make_unlistable(&self, dir: &GraphDir, on: bool) {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if on { 0o000 } else { 0o755 };
-            fs::set_permissions(dir.as_str(), fs::Permissions::from_mode(mode)).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if on { 0o000 } else { 0o755 };
+                fs::set_permissions(dir.as_str(), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(windows)]
+            unreachable!("Unix only: the clause that shuts a folder skips Windows {dir} {on}");
         }
         fn cross_device_next_relocate(&self) {
             *self.cross_device.lock().unwrap() = true;
@@ -2749,6 +2700,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_temp_file_swapped_for_a_symlink_is_not_renamed_into_place() {
         let (files, root, temp) = graph_files();
@@ -2873,6 +2825,7 @@ mod tests {
         GraphDir::parse(temp.0.to_str().unwrap()).unwrap()
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn the_vector_cache_root_is_private_or_refuses_everything() {
         use std::os::unix::fs::PermissionsExt;
@@ -2909,6 +2862,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_shard_folder_symlinked_out_of_the_roots_is_never_followed() {
         let (inside, outside) = (temp_root(), temp_root());
@@ -3033,16 +2987,21 @@ mod tests {
             })
         );
         assert_eq!(files.bytes_read_for_tests(), 0);
-        let made = std::process::Command::new("mkfifo")
-            .arg(folder.join("edges.jsonl"))
-            .status()
-            .unwrap();
-        assert!(made.success());
-        assert!(
-            matches!(files.read(&g, GraphFile::Edges), Err(FilesError::Io(m)) if m.contains("not a regular file"))
-        );
+        // Unix only: Windows has no FIFOs (Git Bash's mkfifo makes a plain file).
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo")
+                .arg(folder.join("edges.jsonl"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            assert!(
+                matches!(files.read(&g, GraphFile::Edges), Err(FilesError::Io(m)) if m.contains("not a regular file"))
+            );
+        }
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_folder_symlinked_outside_the_roots_is_refused() {
         let (inside, outside) = (temp_root(), temp_root());
@@ -3058,6 +3017,7 @@ mod tests {
         assert!(!outside.0.join("g").exists());
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_graph_file_symlinked_outside_the_roots_is_refused_on_read() {
         let (inside, outside) = (temp_root(), temp_root());
@@ -3077,6 +3037,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_root_and_a_path_that_resolve_to_the_same_place_match() {
         // A root given through a symlink and a path given by its real location (and the other way round) are
@@ -3098,6 +3059,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn every_spelling_of_one_folder_resolves_to_one_identity() {
         let temp = temp_root();
@@ -3112,6 +3074,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // Unix mode bits; on Windows files inherit the profile ACL (ruling 7)
     #[test]
     fn a_failed_folder_sync_after_the_rename_is_not_an_error() {
         use std::os::unix::fs::PermissionsExt;
@@ -3156,6 +3119,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn skill_reads_never_follow_a_link_or_wait_on_a_fifo() {
         // F94 plants: a link or FIFO where the walk saw a file or folder is refused, never followed or waited on.
@@ -3228,6 +3192,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
     #[test]
     fn a_skill_root_says_link_or_not_without_following_it() {
         // F111: a link answers with its own target (never followed), a folder with None, nothing there with Err.

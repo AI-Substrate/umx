@@ -96,6 +96,12 @@ pub fn run(
         [daemon, start, rest @ ..] if daemon == "daemon" && start == "start" => {
             match umx_cli::daemon_start_flags(rest) {
                 Ok(flags) => {
+                    // Windows' login start: start the service's daemon detached and return (ruling 6).
+                    if flags.service
+                        && let Some(detached) = umx_daemon::service_detach(&config)
+                    {
+                        return ExitCode::from(umx_cli::emit(&detached, output));
+                    }
                     if let Some(ms) = flags.idle_unload_ms {
                         config = config.idle_unload_flag(ms);
                     }

@@ -687,7 +687,7 @@ pub fn validate(spec: &KeySpec, value: &ConfigValue) -> Result<(), &'static str>
                 n.is_finite() && (f64::from(min) / 1e4..=f64::from(max) / 1e4).contains(&n)
             })
         }
-        (ValueKind::Path, ConfigValue::Text(t)) => is_text(t) && t.starts_with('/'),
+        (ValueKind::Path, ConfigValue::Text(t)) => is_text(t) && crate::ports::is_absolute_path(t),
         (ValueKind::Folder, ConfigValue::Text(t)) => {
             t.len() <= 1024 && !t.chars().any(char::is_control) && GraphDir::parse(t).is_ok()
         }
@@ -704,7 +704,7 @@ pub fn parse_value(spec: &KeySpec, text: &str) -> Result<ConfigValue, &'static s
             ConfigValue::Decimal(Decimal::new(text.parse().map_err(|_| spec.expected)?))
         }
         ValueKind::Folders => ConfigValue::List(
-            text.split(':')
+            text.split(LIST_SEPARATOR)
                 .filter(|d| !d.is_empty())
                 .map(str::to_string)
                 .collect(),
@@ -1004,12 +1004,15 @@ fn default_value(spec: &KeySpec, full: &str, defaults: &Entries) -> Option<Confi
         .or_else(|| spec.default.and_then(|d| parse_value(spec, d).ok()))
 }
 
+/// What separates folders in a folders env value (UMX_ROOTS): `:` as in PATH, or `;` on Windows, where paths hold `:`.
+pub const LIST_SEPARATOR: char = if cfg!(windows) { ';' } else { ':' };
+
 /// An env value for a setting: folders keep only absolute entries (UMX_ROOTS as before), others must be valid.
 fn env_value(spec: &KeySpec, raw: &str) -> Option<ConfigValue> {
     match spec.kind {
         ValueKind::Folders => {
             let dirs: Vec<String> = raw
-                .split(':')
+                .split(LIST_SEPARATOR)
                 .map(str::trim)
                 .filter(|d| GraphDir::parse(d).is_ok())
                 .map(str::to_string)
@@ -1574,7 +1577,7 @@ mod tests {
         assert!(parse_value(spec("daemon.idle_unload"), "0").is_ok());
         assert!(parse_value(spec("daemon.idle_unload"), "721h").is_err());
         assert_eq!(
-            parse_value(spec("roots"), "/a:/b"),
+            parse_value(spec("roots"), &format!("/a{LIST_SEPARATOR}/b")),
             Ok(ConfigValue::List(vec!["/a".into(), "/b".into()]))
         );
         assert!(parse_value(spec("roots"), "relative").is_err());
@@ -1724,7 +1727,11 @@ mod tests {
                 ("daemon.idle_unload", text("2h")),
                 ("roots", ConfigValue::List(vec!["/m".into()])),
             ]),
-            env: [("UMX_ROOTS".to_string(), "/e:relative".to_string())].into(),
+            env: [(
+                "UMX_ROOTS".to_string(),
+                format!("/e{LIST_SEPARATOR}relative"),
+            )]
+            .into(),
             flags: entries(&[("daemon.idle_unload", text("5m"))]),
             defaults: entries(&[("roots", ConfigValue::List(vec!["/home".into()]))]),
             ..Inputs::default()

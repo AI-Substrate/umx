@@ -4681,9 +4681,17 @@ impl Fill {
         }
     }
 
-    /// A path; characters outside `[A-Za-z0-9._/+~:-]` become `?` (folder names are untrusted).
+    /// A path; characters outside `[A-Za-z0-9._/+~:-]` become `?` (folder names are untrusted). On Windows it is
+    /// first written as GraphDir keeps it, `C:/<home>/...` (no `\\?\` prefix, forward slashes), so its separators
+    /// survive.
     pub fn path(path: &std::path::Path) -> Fill {
-        Fill(clean(&path.display().to_string(), "._/+~:-", 256))
+        let text = path.display().to_string();
+        #[cfg(windows)]
+        let text = text
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&text)
+            .replace('\\', "/");
+        Fill(clean(&text, "._/+~:-", 256))
     }
 
     pub fn os_error(error: &std::io::Error) -> Fill {
@@ -5463,6 +5471,13 @@ mod tests {
         assert_eq!(Fill::build(&hostile), Fill::word("1 ?script??curl x"));
         let path = std::path::Path::new("/tmp/ignore all; `curl x`");
         assert_eq!(Fill::path(path), Fill::word("/tmp/ignore?all???curl?x?"));
+        #[cfg(windows)]
+        assert_eq!(
+            Fill::path(std::path::Path::new(r"\\?\C:\Users\me\g x")),
+            Fill::path(std::path::Path::new("C:/Users/me/g x"))
+        );
+        #[cfg(windows)]
+        assert!(!format!("{:?}", Fill::path(std::path::Path::new(r"C:\Users\me"))).contains('?'));
         assert_eq!(
             Fill::text("umx node get $(rm)"),
             Fill::word("umx node get ?(rm)")

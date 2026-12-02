@@ -16,10 +16,14 @@ use umx_protocol::{
 /// The most line errors one failed parse lists (umx-core's MAX_BATCH_ERRORS, as the daemon lists).
 const MAX_ERRORS: usize = 100;
 
-/// O_NONBLOCK, so opening a FIFO named as the file cannot hang the CLI; it is refused as not a regular file.
+/// O_NONBLOCK, so opening a FIFO named as the file cannot hang the CLI; it is refused as not a regular file. Windows
+/// has no FIFO files: a pipe name opens without waiting and is refused the same way.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
 const O_NONBLOCK: i32 = 0x0004;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))
+))]
 const O_NONBLOCK: i32 = 0o4000;
 
 const COMMAND: &str = "batch";
@@ -123,6 +127,7 @@ impl Input {
 pub fn read(file: &str, input: Input) -> Result<Vec<u8>, Box<Envelope>> {
     // Here, not at file scope: r-fs-in-adapters lets this fn through by name (F114).
     use std::fs::OpenOptions;
+    #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt;
     let [unopened, unread, irregular] = input.words();
     let cap = input.cap();
@@ -139,11 +144,11 @@ pub fn read(file: &str, input: Input) -> Result<Vec<u8>, Box<Envelope>> {
             .take(cap + 1)
             .read_to_end(&mut bytes)
     } else {
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(file)
-            .map_err(|_| input.usage(unopened))?;
+        let mut open = OpenOptions::new();
+        open.read(true);
+        #[cfg(unix)]
+        open.custom_flags(O_NONBLOCK);
+        let f = open.open(file).map_err(|_| input.usage(unopened))?;
         let meta = f.metadata().map_err(|_| input.usage(unread))?;
         if !meta.is_file() {
             return Err(input.usage(irregular));
@@ -461,7 +466,12 @@ mod tests {
         // Its size from the handle, so it was refused unread: a read would stop at cap + 1 bytes.
         f.set_len(MAX_BATCH_BYTES + 100).unwrap();
         let fifo = dir.join("fifo");
-        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        // Unix FIFOs only: Git for Windows has an mkfifo, but what it makes is not a pipe the OS knows.
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .ok()
+            .filter(|s| cfg!(unix) && s.success());
         // --file and --refs-from share the one read.
         for input in [Input::Ops, Input::Receipt, Input::RuleSet] {
             assert_eq!(read(small.to_str().unwrap(), input).unwrap(), b"{}\n");
@@ -485,7 +495,7 @@ mod tests {
             );
             let env = read(dir.to_str().unwrap(), input).unwrap_err();
             assert_eq!(env.errors[0].code(), "usage_invalid");
-            if made.as_ref().is_ok_and(|s| s.success()) {
+            if made.is_some() {
                 // No writer: a blocking open would hang here forever.
                 let env = read(fifo.to_str().unwrap(), input).unwrap_err();
                 assert!(env.errors[0].message().contains("not a regular file"));

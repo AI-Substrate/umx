@@ -9,6 +9,19 @@ publish.workspace = true
 libc.workspace = true
 umx-core.workspace = true
 ulid.workspace = true
+umx-conn.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 umx-contracts.workspace = true

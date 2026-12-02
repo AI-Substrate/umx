@@ -1,6 +1,9 @@
 //! The req-39 agent walkthrough, run against the stub build with the network denied by the OS (req-51).
 //! Run it with `cargo test -p umx --features stub --test walkthrough` (`just walkthrough`).
 #![cfg(feature = "stub")]
+// Unix only (prime's ruling on ruling 9): the network is denied with sandbox-exec or unshare; tests/windows.rs covers
+// Windows.
+#![cfg(unix)]
 
 use std::io::{BufRead, BufReader};
 use std::net::UdpSocket;

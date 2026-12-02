@@ -11,6 +11,10 @@ use core::fmt;
 
 /// An absolute, normalised graph folder path: starts with `/`, no `.` or `..` parts, no empty parts, no trailing
 /// `/`. Whether it is inside the allowed roots is the adapter's check (req-47).
+///
+/// On Windows it may also start with a drive, kept as one form: `C:/Users/me/g` (an upper-case drive letter and
+/// `/` between parts). `C:\Users\me\g` and the verbatim `\\?\C:\Users\me\g` parse to that form; a UNC path
+/// (`\\server\share`) and a part holding `:` (an alternate data stream) are refused.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphDir(String);
 
@@ -20,20 +24,51 @@ pub enum GraphDirError {
     DotSegment,
 }
 
+/// True if `path` is absolute in umx's path form: it starts with `/`, or on Windows with a drive and a separator
+/// (`C:/` or `C:\`). Windows-only forms never count on Unix, where `C:/x` is a relative path.
+pub fn is_absolute_path(path: &str) -> bool {
+    path.starts_with('/') || (cfg!(windows) && drive_root(path).is_some())
+}
+
+/// The drive of a Windows absolute path (`C:/...` or `C:\...`), upper-cased.
+fn drive_root(path: &str) -> Option<char> {
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+        .then(|| char::from(b[0].to_ascii_uppercase()))
+}
+
 impl GraphDir {
     pub fn parse(path: &str) -> Result<GraphDir, GraphDirError> {
-        if !path.starts_with('/') {
+        #[cfg(windows)]
+        let owned = {
+            let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+            if path.starts_with(r"\\") || path.starts_with("//") {
+                return Err(GraphDirError::NotAbsolute);
+            }
+            path.replace('\\', "/")
+        };
+        #[cfg(windows)]
+        let path = owned.as_str();
+        let (mut out, rest) = if let Some(rest) = path.strip_prefix('/') {
+            (String::new(), rest)
+        } else if let Some(drive) = drive_root(path).filter(|_| cfg!(windows)) {
+            (alloc::format!("{drive}:"), &path[3..])
+        } else {
             return Err(GraphDirError::NotAbsolute);
-        }
-        let mut out = String::new();
-        for part in path.split('/').filter(|p| !p.is_empty()) {
-            if part == "." || part == ".." || part.contains('\0') {
+        };
+        let top = out.len();
+        for part in rest.split('/').filter(|p| !p.is_empty()) {
+            if part == "."
+                || part == ".."
+                || part.contains('\0')
+                || (cfg!(windows) && part.contains(':'))
+            {
                 return Err(GraphDirError::DotSegment);
             }
             out.push('/');
             out.push_str(part);
         }
-        if out.is_empty() {
+        if out.len() == top {
             out.push('/');
         }
         Ok(GraphDir(out))
@@ -43,16 +78,20 @@ impl GraphDir {
         &self.0
     }
 
-    /// True if this folder is `root` or inside it, compared by whole path parts.
+    /// True if this folder is `root` or inside it, compared by whole path parts. A root ending in `/` (`/`, or a
+    /// Windows drive's `C:/`) holds everything that starts with it.
     pub fn is_within(&self, root: &GraphDir) -> bool {
-        root.0 == "/"
+        (root.0.ends_with('/') && self.0.starts_with(root.0.as_str()))
             || self.0 == root.0
             || (self.0.starts_with(root.0.as_str())
                 && self.0.as_bytes().get(root.0.len()) == Some(&b'/'))
     }
 
     pub fn join(&self, child: &str) -> Result<GraphDir, GraphDirError> {
-        GraphDir::parse(&alloc::format!("{}/{}", self.0, child))
+        // A root (`/`, `C:/`) already ends in `/`: `//x` would read as a Windows UNC path.
+        let sep = if self.0.ends_with('/') { "" } else { "/" };
+        let child = child.trim_start_matches('/');
+        GraphDir::parse(&alloc::format!("{}{sep}{child}", self.0))
     }
 }
 
@@ -607,5 +646,48 @@ mod tests {
                 .unwrap()
                 .is_within(&GraphDir::parse("/").unwrap())
         );
+        assert!(!is_absolute_path("C:/Users/me") || cfg!(windows));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn graph_dirs_on_windows() {
+        for given in [
+            r"C:\Users\me\g",
+            "c:/Users/me/g/",
+            r"\\?\C:\Users\me\g",
+            r"C:\Users\\me\g\",
+        ] {
+            assert_eq!(
+                GraphDir::parse(given).unwrap().as_str(),
+                "C:/Users/me/g",
+                "{given}"
+            );
+        }
+        let drive = GraphDir::parse(r"C:\").unwrap();
+        assert_eq!(drive.as_str(), "C:/");
+        assert!(GraphDir::parse("C:/a").unwrap().is_within(&drive));
+        assert!(!GraphDir::parse("D:/a").unwrap().is_within(&drive));
+        assert_eq!(drive.join("g").unwrap().as_str(), "C:/g");
+        assert_eq!(
+            GraphDir::parse("/").unwrap().join("g").unwrap().as_str(),
+            "/g"
+        );
+        for bad in [r"\\server\share\g", "//server/share", "C:g", "g"] {
+            assert_eq!(
+                GraphDir::parse(bad),
+                Err(GraphDirError::NotAbsolute),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            GraphDir::parse(r"C:\g\x:stream"),
+            Err(GraphDirError::DotSegment)
+        );
+        assert_eq!(
+            GraphDir::parse(r"C:\g\..\h"),
+            Err(GraphDirError::DotSegment)
+        );
+        assert!(is_absolute_path(r"C:\g") && is_absolute_path("/g") && !is_absolute_path("g"));
     }
 }

@@ -131,6 +131,79 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/marks"
 
+  # The native Windows build, x64 and Arm64, each on its own architecture (never emulated), with scripts/check-windows
+  # in Git Bash: the same build, lint, test and rule steps as `just check`. Same cache rules as check (C5).
+  check-windows:
+    name: check (${{ matrix.leg }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            leg: windows-x64
+            arch: AMD64
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            leg: windows-arm64
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      # Git Bash may itself be an x64 build under emulation, which also changes what .NET reports, so the machine's own
+      # PROCESSOR_ARCHITECTURE is read from the registry, not uname.
+      - name: Architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          actual="$(powershell.exe -NoProfile -Command '(Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").PROCESSOR_ARCHITECTURE' | tr -d '\r')"
+          echo "OS architecture: $actual (expected $EXPECTED_ARCH)"
+          [ "$actual" = "$EXPECTED_ARCH" ]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml's compiler, whose host must be this leg's target: a native build, not a cross build.
+      - name: Rust toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        # llama.cpp's submodule holds paths over Windows' 260-character limit, which cargo's git checkout refuses
+        # unless git allows long paths.
+        run: |
+          git config --global core.longpaths true
+          rustup toolchain install
+          rustup default "$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustc -vV
+          host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
+          [ "$host" = "$TARGET" ]
+      # llama.cpp's C and C++ build with clang-cl on Arm64 Windows, not cl.exe (scripts/windows-arm64-env says why).
+      - name: Arm64 C and C++ compiler
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        run: scripts/windows-arm64-env >> "$GITHUB_ENV"
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.os }}-
+      - name: check-windows
+        run: scripts/check-windows
+      - name: Full-size writers test
+        run: |
+          export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
+          cargo test -p umx --locked --test writers -- --ignored
+      - name: Cache save
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
   # Decides whether ui-check runs: on a manual run always; on a PR when apps/**, the justfile (its recipe) or this
   # workflow changed. A pull_request run checks out the PR merged onto main, so the PR's change is HEAD^1..HEAD, with
   # no event text read. Anything it cannot read runs ui-check.

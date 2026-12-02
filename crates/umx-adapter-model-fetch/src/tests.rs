@@ -232,6 +232,7 @@ fn a_missing_size_is_refused() {
 }
 
 /// Security: a symlink at the temp name is refused, never written through, and left for the user to look at.
+#[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows
 #[test]
 fn a_symlinked_temp_name_is_refused() {
     let w = World::new();
@@ -346,7 +347,7 @@ fn overlapping_fetches_never_publish_the_other_unverified_temp() {
         HfModelFetcher::build(format!("http://{address}"), vec!["127.0.0.1".into()], false);
     port.models_lock = Some(test_lock);
     let spec = source(Case::Good);
-    let target = PathBuf::from(spec.folder(&w.models)).join(&spec.files[0].path);
+    let target = std::path::PathBuf::from(spec.folder(&w.models)).join(&spec.files[0].path);
     let (a_ready, a_progress) = mpsc::channel();
     let (a_release, a_resume) = mpsc::channel::<()>();
     let (b_ready, b_progress) = mpsc::channel();

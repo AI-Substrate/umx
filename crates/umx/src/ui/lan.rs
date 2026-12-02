@@ -1,7 +1,23 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+/// A file's (mode bits, owner, (device, inode)). Windows has none of them; the profile's ACL is the boundary
+/// (ruling 7), so it reads as an owner-only 0600 file with one identity, and its owner is never compared
+/// (`config.uid` is None there).
+fn parts(meta: &fs::Metadata) -> (u32, u32, (u64, u64)) {
+    #[cfg(unix)]
+    let parts = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.mode(), meta.uid(), (meta.dev(), meta.ino()))
+    };
+    #[cfg(windows)]
+    let parts = {
+        let _ = meta;
+        (0o600, 0, (0, 0))
+    };
+    parts
+}
 
 use umx_core::ports::UiHost;
 use umx_daemon::Config;
@@ -46,8 +62,8 @@ fn read(path: &Path, uid: Option<u32>) -> Result<Option<String>, Issue> {
         }
     };
     if !meta.is_file()
-        || meta.permissions().mode() & 0o777 != 0o600
-        || uid.is_some_and(|u| meta.uid() != u)
+        || parts(&meta).0 & 0o777 != 0o600
+        || uid.is_some_and(|u| parts(&meta).1 != u)
     {
         return Err(super::failed(
             "the LAN password must be a regular file owned by you with mode 0600",
@@ -58,7 +74,7 @@ fn read(path: &Path, uid: Option<u32>) -> Result<Option<String>, Issue> {
     let opened = file
         .metadata()
         .map_err(|e| super::failed(&format!("cannot inspect the LAN password: {e}")))?;
-    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+    if parts(&opened).2 != parts(&meta).2 {
         return Err(super::failed(
             "the LAN password file changed while opening it",
         ));
@@ -89,7 +105,8 @@ pub(super) fn ensure(config: &Config, host: &dyn UiHost, rotate: bool) -> Result
         .map_err(|e| super::failed(&format!("cannot create UMX_HOME: {e}")))?;
     let home = fs::metadata(&config.home)
         .map_err(|e| super::failed(&format!("cannot inspect UMX_HOME: {e}")))?;
-    if home.permissions().mode() & 0o022 != 0 || config.uid.is_some_and(|u| home.uid() != u) {
+    let (home_mode, home_owner, _) = parts(&home);
+    if home_mode & 0o022 != 0 || config.uid.is_some_and(|u| home_owner != u) {
         return Err(super::failed(
             "UMX_HOME must belong to you and not be writable by others",
         ));
@@ -97,10 +114,11 @@ pub(super) fn ensure(config: &Config, host: &dyn UiHost, rotate: bool) -> Result
     let password = generate(host)?;
     let nonce = host.code().map_err(|e| super::issue(&e))?;
     let temporary = config.home.join(format!(".ui-lan-password-{nonce}"));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options
         .open(&temporary)
         .map_err(|e| super::failed(&format!("cannot create the LAN password: {e}")))?;
     let result = (|| {
@@ -152,9 +170,10 @@ pub fn password(config: &Config, rotate: bool) -> Envelope {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // Unix mode bits and a symlink; on Windows files inherit the profile ACL (ruling 7)
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use umx_fakes::FakeUiHost;
 
     #[test]

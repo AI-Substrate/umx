@@ -254,7 +254,7 @@ impl AgentIdentity for PijAgentIdentity {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // the stub pij-rs tools are /bin/sh scripts
 mod tests {
     use super::*;
     use std::fs;
