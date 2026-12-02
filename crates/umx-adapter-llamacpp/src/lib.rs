@@ -676,21 +676,12 @@ impl LlamaEmbedder {
                 "{} was replaced while it was written; refusing to keep it",
                 part.display()
             ))),
-            Ok(got) if got == want => match std::fs::rename(&part, path) {
-                // Windows refuses to rename over a file another initialiser already put there and has open; that
-                // file is the same pinned F32 copy (the caller verifies it next), so ours goes.
-                #[cfg(windows)]
-                Err(_) if path.is_file() => {
-                    let _ = std::fs::remove_file(&part);
-                    Ok(())
-                }
-                moved => moved.map_err(|e| {
-                    failed(format!(
-                        "cannot move the CPU model file into {}: {e}",
-                        path.display()
-                    ))
-                }),
-            },
+            Ok(got) if got == want => publish(&part, path).map_err(|e| {
+                failed(format!(
+                    "cannot move the CPU model file into {}: {e}",
+                    path.display()
+                ))
+            }),
             Ok(got) => Err(failed(format!(
                 "the F32 copy of {} has sha256 {got}, not the pinned {want}; refusing to keep it",
                 main.display()
@@ -753,6 +744,23 @@ fn remove_parts(path: &Path) {
         if file.starts_with(&prefix) && file.ends_with(".part") {
             let _ = std::fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Puts the finished temporary file `part` at `path`. Unix: a rename. Windows: a hard link, which never replaces a
+/// file already there (another initialiser's identical copy, which it may be loading: Windows refuses to replace an
+/// open file, and a load racing a replace fails), then the temporary name goes. The caller verifies `path` next.
+fn publish(part: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::fs::rename(part, path);
+    #[cfg(windows)]
+    {
+        match std::fs::hard_link(part, path) {
+            Err(e) if !path.is_file() => return Err(e),
+            _ => {}
+        }
+        let _ = std::fs::remove_file(part);
+        Ok(())
     }
 }
 

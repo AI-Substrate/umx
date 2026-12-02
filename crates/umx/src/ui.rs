@@ -889,11 +889,13 @@ mod tests {
         fs::remove_file(dir.join(".next/standalone/server.js")).unwrap();
         let issue = app_dir(&c).unwrap_err();
         assert_eq!(issue.code(), "ui_not_built");
+        // Messages name Windows paths with `/` (Fill::path).
+        let shown = dir.display().to_string();
+        #[cfg(windows)]
+        let shown = shown.replace('\\', "/");
         assert!(
             issue.message().contains(&format!(
-                "pnpm --dir {} install --frozen-lockfile && pnpm --dir {} build",
-                dir.display(),
-                dir.display()
+                "pnpm --dir {shown} install --frozen-lockfile && pnpm --dir {shown} build"
             )),
             "{}",
             issue.message()
