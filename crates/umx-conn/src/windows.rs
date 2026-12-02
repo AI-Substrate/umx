@@ -452,10 +452,14 @@ struct Reading {
     ended: bool,
 }
 
+/// The write side. `write` reports only bytes that are in the pipe, as a Unix partial write does, so a caller's
+/// own deadline covers every byte; nothing it was told went out waits for a later flush or shutdown.
 #[derive(Default)]
 struct Writing {
-    /// Chunk bytes accepted from the caller but not yet in the pipe.
+    /// Header bytes of the open chunk not yet in the pipe (never payload).
     pending: Vec<u8>,
+    /// Payload bytes the open chunk still owes; the caller's next bytes fill them, with no new header.
+    open: u32,
     ended: bool,
 }
 
@@ -496,7 +500,7 @@ impl Pipe {
         }
     }
 
-    /// Writes as much of `w.pending` as goes by `by`; the bytes that went.
+    /// Writes as much of `w.pending` (header or end bytes) as goes by `by`; the bytes that went.
     fn drain(&self, w: &mut Writing, by: Option<Instant>) -> (usize, io::Result<()>) {
         let h = self.handle.0;
         let mut sent = 0;
@@ -523,11 +527,15 @@ impl Pipe {
         if w.ended {
             return Ok(());
         }
+        w.ended = true;
+        // A chunk the caller never finished: no end chunk can follow it, so the peer sees the stream end, after the
+        // bytes that went, when this end closes, as a Unix reader does after a cut-off write.
+        if w.open > 0 {
+            return Ok(());
+        }
         w.pending.extend_from_slice(&0u32.to_le_bytes());
         let by = deadline(&self.write_timeout);
-        let r = self.drain(&mut w, by).1;
-        w.ended = true;
-        r
+        self.drain(&mut w, by).1
     }
 }
 
@@ -683,22 +691,51 @@ impl Write for &Stream {
             return Err(ErrorKind::BrokenPipe.into());
         }
         let by = deadline(&pipe.write_timeout);
+        // The open chunk's header first; a timeout here takes none of `buf`.
         if !w.pending.is_empty() {
             pipe.drain(&mut w, by).1?;
         }
         if buf.is_empty() {
             return Ok(0);
         }
-        let chunk = &buf[..buf.len().min(CHUNK)];
-        w.pending
-            .extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-        w.pending.extend_from_slice(chunk);
-        match pipe.drain(&mut w, by) {
-            (_, Ok(())) => Ok(chunk.len()),
-            // Part of the chunk is in the pipe: the rest goes first on the next write, flush or shutdown.
-            (sent, Err(e)) if sent > 0 && e.kind() == ErrorKind::TimedOut => Ok(chunk.len()),
-            (_, Err(e)) => {
-                w.pending.clear();
+        // A new chunk goes out with its header in one write; an open one takes the next bytes it owes.
+        let (out, head): (std::borrow::Cow<'_, [u8]>, usize) = if w.open == 0 {
+            let n = buf.len().min(CHUNK);
+            let mut framed = Vec::with_capacity(4 + n);
+            framed.extend_from_slice(&(n as u32).to_le_bytes());
+            framed.extend_from_slice(&buf[..n]);
+            w.open = n as u32;
+            (framed.into(), 4)
+        } else {
+            (buf[..buf.len().min(w.open as usize)].into(), 0)
+        };
+        let h = pipe.handle.0;
+        let len = out.len() as u32;
+        let ptr = out.as_ptr();
+        // SAFETY: `out` outlives the operation, which `overlapped` waits for.
+        match overlapped(h, by, |ov| unsafe {
+            WriteFile(h, ptr, len, null_mut(), ov)
+        }) {
+            Ok(k) if k > head => {
+                w.open -= (k - head) as u32;
+                Ok(k - head)
+            }
+            // Only part of the header went (a cancelled write): the rest goes first next time; none of `buf` did.
+            Ok(k) if k > 0 => {
+                w.pending = out[k..head].to_vec();
+                Err(ErrorKind::TimedOut.into())
+            }
+            Ok(_) => {
+                if head > 0 {
+                    w.open = 0;
+                }
+                Err(ErrorKind::WriteZero.into())
+            }
+            // Nothing went out: a new chunk was never started.
+            Err(e) => {
+                if head > 0 {
+                    w.open = 0;
+                }
                 Err(e)
             }
         }

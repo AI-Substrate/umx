@@ -111,6 +111,42 @@ fn a_listener_end_that_wrote_and_closed_is_still_read_to_its_end() {
     assert_eq!(got, reply);
 }
 
+/// Review (PR 101): a reply bigger than a chunk, written as the daemon's write_reply does (each write at most 250
+/// ms, the whole by a long deadline), to a reader that stalls past those slices, then shut and dropped, arrives
+/// whole: a write never says bytes went that are still waiting for the shutdown.
+#[test]
+fn a_big_reply_to_a_stalled_reader_arrives_whole_after_shutdown() {
+    let path = fresh("stall");
+    let listener = Listener::bind(&path).unwrap();
+    let mut c = Stream::connect(&path).unwrap();
+    let s = listener.accept().unwrap();
+    let reply: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let sent = reply.clone();
+    let writer = std::thread::spawn(move || {
+        let mut s = s;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut at = 0;
+        while at < sent.len() {
+            assert!(Instant::now() < deadline, "not all written by the deadline");
+            s.set_write_timeout(Some(Duration::from_millis(250)))
+                .unwrap();
+            match s.write(&sent[at..]) {
+                Ok(0) => panic!("write zero"),
+                Ok(n) => at += n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let _ = s.shutdown(Shutdown::Both);
+    });
+    std::thread::sleep(Duration::from_millis(1_000));
+    let mut got = Vec::new();
+    c.read_to_end(&mut got).unwrap();
+    writer.join().unwrap();
+    assert_eq!(got.len(), reply.len());
+    assert!(got == reply, "the reply's bytes changed");
+}
+
 #[test]
 fn a_write_to_a_closed_peer_fails() {
     let (a, b) = Stream::pair().unwrap();
