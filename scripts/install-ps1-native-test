@@ -54,7 +54,7 @@ release() {
     if [ "$fault" = extra ]; then
         python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "a").writestr(sys.argv[2], b"x")' "$d/$zip" "umx-$target/README"
     fi
-    (cd "$d" && sha256sum "$zip") >"$d/SHA256SUMS"
+    "$repo/scripts/release-assets" sums "$d" "$zip" >"$d/SHA256SUMS"
     if [ "$fault" = tampered ]; then printf 'x' >>"$d/$zip"; fi
     if [ "$fault" = nosum ]; then printf '%064d  install.ps1\n' 0 >"$d/SHA256SUMS"; fi
     cp -R "$d" "$dir/latest/download"
