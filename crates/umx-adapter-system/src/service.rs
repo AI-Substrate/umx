@@ -1195,11 +1195,12 @@ mod run_key {
             };
             let child =
                 crate::sys::spawn_detached(&mut command).map_err(failed("start the umx daemon"))?;
-            if let Err(e) = job.assign(&child) {
+            // The daemon holds a handle to its own job, so the job's name (its pid for status, and the stop for
+            // restart and uninstall) outlives this process.
+            if let Err(e) = job.assign(&child).and_then(|()| job.give_to(&child)) {
                 let _ = crate::sys::terminate_pid(child.id());
                 return Err(failed("put the umx daemon in its job")(e));
             }
-            // The job keeps its name while the daemon runs in it: this handle may close now.
             Ok(())
         }
     }

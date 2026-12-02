@@ -109,10 +109,15 @@ mod win {
     use std::process::{Child, ChildStdout, Command};
     use std::sync::{Mutex, mpsc};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND,
+        ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -121,9 +126,9 @@ mod win {
         SetInformationJobObject, TerminateJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetProcessTimes,
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetCurrentProcess,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     };
 
     /// Job access rights (winnt.h; windows-sys does not carry them): add a process, stop them all.
@@ -241,6 +246,30 @@ mod win {
             // SAFETY: the call filled the header; read its second count.
             let listed = unsafe { *buf.as_ptr().cast::<u32>().add(1) } as usize;
             Ok(buf[1..=listed.min(64)].iter().map(|&p| p as u32).collect())
+        }
+
+        /// Gives `child` a handle to this job, which keeps the job's name while the child runs: a name lasts only as
+        /// long as some handle to the job is open, and the process that made the job may exit first.
+        pub(crate) fn give_to(&self, child: &Child) -> io::Result<()> {
+            let mut theirs: HANDLE = std::ptr::null_mut();
+            // SAFETY: both process handles and the job handle are open for the call; `theirs` is written on
+            // success and belongs to the child (it closes when the child exits).
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    (self.0).0,
+                    child.as_raw_handle(),
+                    &mut theirs,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
         }
 
         pub(crate) fn terminate(&self) -> io::Result<()> {
@@ -366,6 +395,17 @@ mod win {
     /// Starts `command` with no console and outside this process's console group and, where the parent's job
     /// allows it, outside that job too, so it outlives the terminal that started it.
     pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+        // A spawn inherits every inheritable handle, so a long-lived child would also hold this process's own
+        // stdin, stdout and stderr (a caller's pipe), and that caller would wait for the child to exit. The command's
+        // own Stdio are made inheritable for it anyway.
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle takes no pointers; a null or invalid handle is skipped.
+            let handle = unsafe { GetStdHandle(which) };
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                // SAFETY: the handle is this process's open std handle; only its inherit flag changes.
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
         let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
         match command
             .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
