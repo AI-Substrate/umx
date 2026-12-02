@@ -35,14 +35,78 @@ export function groupOf(g: GraphSummary): PickGroup {
   return !g.openable ? "blocked" : g.state === "loaded" ? "loaded" : "idle";
 }
 
-/** The graphs whose alias holds every word of `query` (any case, any order), in umx's order. */
-export function matchGraphs<G extends Pick<GraphSummary, "alias">>(graphs: readonly G[], query: string): G[] {
+/** The graphs whose alias, repository or levels hold every word of `query` (any case, any order), in umx's order. */
+export function matchGraphs<G extends Pick<GraphSummary, "alias"> & Partial<Pick<GraphSummary, "repo" | "group">>>(graphs: readonly G[], query: string): G[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [...graphs];
   return graphs.filter((g) => {
-    const a = g.alias.toLowerCase();
+    const a = [g.alias, g.repo ?? "", ...(g.group ?? [])].join("\n").toLowerCase();
     return words.every((w) => a.includes(w));
   });
+}
+
+/** The label of the graphs that are in no repository. */
+export const NO_REPO = "Not in a repo";
+
+/** One branch of the picker's tree: a repository (depth 0) or a level below it (1, 2). `graphs` sit at the branch
+ * itself; `count` is every graph under it. */
+export type Branch<G> = { key: string; label: string; depth: number; graphs: G[]; children: Branch<G>[]; count: number };
+
+const PICK_ORDER: Record<PickGroup, number> = { loaded: 0, idle: 1, blocked: 2 };
+
+/** Whether a branch of the tree shows its graphs: with a search, every branch (the tree holds only matches); else
+ * repositories are open and levels closed unless they hold a graph on the canvas, and a branch the person opened or
+ * closed (`flipped`) is the other way. */
+export function branchOpen(b: Branch<Pick<GraphSummary, "alias">>, at: { query: string; canvas: readonly string[]; flipped: ReadonlySet<string> }): boolean {
+  if (at.query.trim() !== "") return true;
+  const byDefault = b.depth === 0 || holds(b, at.canvas);
+  return at.flipped.has(b.key) ? !byDefault : byDefault;
+}
+
+/** `flipped` after the person clicks branch `key`'s header. While a search is on every branch is open (the tree holds
+ * only matches), so the click changes nothing; otherwise the branches would come back the other way once the search is
+ * cleared. */
+export function flipBranch(flipped: ReadonlySet<string>, key: string, query: string): ReadonlySet<string> {
+  if (query.trim() !== "") return flipped;
+  const next = new Set(flipped);
+  if (!next.delete(key)) next.add(key);
+  return next;
+}
+
+function holds(b: Branch<Pick<GraphSummary, "alias">>, aliases: readonly string[]): boolean {
+  return b.graphs.some((g) => aliases.includes(g.alias)) || b.children.some((c) => holds(c, aliases));
+}
+
+/** The graphs as a tree, repository > level 1 > level 2 > graphs, as umx placed them (`group` holds at most two
+ * levels). Repositories and levels sort by name, the graphs in no repository last; at each branch, graphs that open
+ * now come first, then those opening loads, then those that cannot open, each in umx's order. */
+export function graphTree<G extends GraphSummary>(graphs: readonly G[]): Branch<G>[] {
+  const roots = new Map<string, Branch<G>>();
+  const branch = (key: string, label: string, depth: number): Branch<G> => ({ key, label, depth, graphs: [], children: [], count: 0 });
+  for (const g of graphs) {
+    const repoKey = g.repoRoot ?? g.repo ?? "";
+    let at: Branch<G> = roots.get(repoKey) ?? branch(`r:${repoKey}`, g.repo ?? NO_REPO, 0);
+    roots.set(repoKey, at);
+    at.count++;
+    for (const level of (g.group ?? []).slice(0, 2)) {
+      let next: Branch<G> | undefined = at.children.find((c) => c.label === level);
+      if (!next) {
+        next = branch(`${at.key}/${level}`, level, at.depth + 1);
+        at.children.push(next);
+      }
+      next.count++;
+      at = next;
+    }
+    at.graphs.push(g);
+  }
+  const byName = (a: Branch<G>, b: Branch<G>) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+  const tidy = (b: Branch<G>): Branch<G> => ({
+    ...b,
+    graphs: b.graphs.map((g, i) => [g, i] as const).sort(([a, i], [c, j]) => PICK_ORDER[groupOf(a)] - PICK_ORDER[groupOf(c)] || i - j).map(([g]) => g),
+    children: b.children.map(tidy).sort(byName),
+  });
+  const repos = [...roots.values()].map(tidy);
+  return [...repos.filter((r) => r.key !== "r:").sort(byName), ...repos.filter((r) => r.key === "r:")];
 }
 
 /** A draft selection with `alias` added (at the end) or taken out. Unlike `toggled` it may become empty: an empty

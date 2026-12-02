@@ -3,8 +3,8 @@
 // daemon's serializer (crates/umx-daemon/src/verbs.rs graph_index).
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GraphList, Scopes } from "@/components/graph-picker";
-import { allGraphs, draftToggled, groupOf, matchGraphs, scopeGraphs, selectMatching, toggled } from "@/lib/graph-set";
+import { GraphList, Scopes, TreeBranch } from "@/components/graph-picker";
+import { allGraphs, branchOpen, draftToggled, flipBranch, graphTree, groupOf, matchGraphs, NO_REPO, scopeGraphs, selectMatching, toggled } from "@/lib/graph-set";
 import { MAX_OPEN } from "@/lib/graph/keys";
 import { firstGraphs } from "@/lib/launch";
 import { searchGraph, similarTo } from "@/lib/search";
@@ -280,5 +280,98 @@ describe("several graphs in the picker (plan 133, D69 (7))", () => {
     expect(html).toContain("+3 left out");
     expect(html).not.toContain("vault");
     expect(html).not.toContain("named");
+  });
+});
+
+describe("the picker as a tree of repositories and levels (graph groups)", () => {
+  const at = (alias: string, repo: string | null, group: string[], more: object = {}) =>
+    index(alias, `01GRAPH${alias.toUpperCase().padEnd(19, "Z").slice(0, 19)}`, "loaded", {
+      path: `/h/${repo ?? "loose"}/${group.join("/")}/${alias}`, repo: repo ? `/h/${repo}` : null, repo_name: repo, group, ...more,
+    });
+  const ROWS_T = [
+    at("north_a", "notes", ["FY27", "North"]),
+    at("north_b", "notes", ["FY27", "North"], { state: "idle" }),
+    at("south", "notes", ["FY27", "South"]),
+    at("east", "notes", ["FY26", "East"]),
+    at("common", "notes", ["shared"]),
+    at("top", "notes", []),
+    at("solo", "app", []),
+    at("loose", null, []),
+  ];
+  const draw = (tree: ReturnType<typeof graphTree>, isOpen: Parameters<typeof TreeBranch>[0]["isOpen"]) =>
+    tree.map((b) => renderToStaticMarkup(<TreeBranch key={b.key} branch={b} isOpen={isOpen} onFlip={() => {}} list={(g) => <GraphList graphs={g} open={[]} onPick={() => {}} />} />)).join("");
+
+  it("reads each row's repository, levels and folder, and builds repo > level 1 > level 2 > graphs with counts", async () => {
+    const list = await listGraphs(harness(ROWS_T).read);
+    expect(list[0]).toMatchObject({ repo: "notes", repoRoot: "/h/notes", group: ["FY27", "North"], path: "/h/notes/FY27/North/north_a" });
+    const tree = graphTree(list);
+    // Repositories by name, the graphs in no repository last.
+    expect(tree.map((b) => [b.label, b.count])).toEqual([["app", 1], ["notes", 6], [NO_REPO, 1]]);
+    const notes = tree[1];
+    expect(notes.graphs.map((g) => g.alias)).toEqual(["top"]);
+    expect(notes.children.map((c) => [c.label, c.count])).toEqual([["FY26", 1], ["FY27", 3], ["shared", 1]]);
+    const north = notes.children[1].children[0];
+    expect([north.label, north.depth, north.graphs.map((g) => g.alias)]).toEqual(["North", 2, ["north_a", "north_b"]]);
+    // A row without groups (an older umx) sits at its repository's top.
+    expect(graphTree(await listGraphs(harness().read)).map((b) => [b.label, b.count, b.children.length])).toEqual([[NO_REPO, 8, 0]]);
+  });
+
+  it("opens repositories and closes levels unless they hold an open graph; a flip or a search opens them", async () => {
+    const tree = graphTree(await listGraphs(harness(ROWS_T).read));
+    const none = { query: "", canvas: [] as string[], flipped: new Set<string>() };
+    const html = draw(tree, (b) => branchOpen(b, none));
+    expect(html).toContain('data-branch="r:/h/notes" data-depth="0" data-open="true"');
+    expect(html).toContain(">top</span>");
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain(">north_a</span>");
+    expect(html).toContain('title="/h/notes"');
+    // The FY27 header counts its three graphs while closed.
+    expect(html).toMatch(/>FY27<\/span><span[^>]*data-testid="branch-count">3</);
+    const fy27 = tree[1].children[1];
+    expect(branchOpen(fy27, { ...none, canvas: ["south"] })).toBe(true);
+    expect(branchOpen(fy27.children[0], { ...none, canvas: ["south"] })).toBe(false);
+    expect(branchOpen(fy27, { ...none, flipped: new Set([fy27.key]) })).toBe(true);
+    expect(branchOpen(tree[1], { ...none, flipped: new Set([tree[1].key]) })).toBe(false);
+    // Each row's folder is its hover title.
+    const open = draw(tree, () => true);
+    expect(open).toContain('title="/h/notes/FY27/North/north_a"');
+    expect(open).toContain('title="/h/notes/FY27/North/north_b\nOpening it loads it"');
+  });
+
+  it("searches every graph by name, repository or level, and the tree holds only the matches, every branch open", async () => {
+    const list = await listGraphs(harness(ROWS_T).read);
+    expect(matchGraphs(list, "north").map((g) => g.alias)).toEqual(["north_a", "north_b"]);
+    expect(matchGraphs(list, "fy27").map((g) => g.alias)).toEqual(["north_a", "north_b", "south"]);
+    expect(matchGraphs(list, "notes sha").map((g) => g.alias)).toEqual(["common"]);
+    const tree = graphTree(matchGraphs(list, "south"));
+    expect(tree.map((b) => b.label)).toEqual(["notes"]);
+    const html = draw(tree, (b) => branchOpen(b, { query: "south", canvas: [], flipped: new Set([tree[0].key]) }));
+    expect(html).toContain(">south</span>");
+    expect(html).not.toContain('aria-expanded="false"');
+    expect(html).not.toContain("north_a");
+  });
+
+  it("a header click while searching changes nothing, so the branches come back as they were once it is cleared", async () => {
+    const tree = graphTree(await listGraphs(harness(ROWS_T).read));
+    const fy27 = tree[1].children[1];
+    const none = new Set<string>();
+    const during = flipBranch(none, fy27.key, "north");
+    expect(during).toBe(none);
+    expect(flipBranch(flipBranch(none, tree[1].key, "  fy "), fy27.key, "x")).toBe(none);
+    expect(branchOpen(fy27, { query: "", canvas: [], flipped: during })).toBe(false);
+    expect(branchOpen(tree[1], { query: "", canvas: [], flipped: during })).toBe(true);
+    // Without a search a click flips the branch, and a second click flips it back.
+    const once = flipBranch(none, fy27.key, " ");
+    expect(branchOpen(fy27, { query: "", canvas: [], flipped: once })).toBe(true);
+    expect(branchOpen(fy27, { query: "", canvas: [], flipped: flipBranch(once, fy27.key, "") })).toBe(false);
+  });
+
+  it("keeps secured rows locked and counts withheld inside the tree", async () => {
+    const list = await listGraphs(harness([...ROWS_T, at("vault", "notes", ["FY27", "North"], { policy: "secured", nodes: 9, edges: 9 })]).read);
+    const html = draw(graphTree(list), () => true);
+    const item = html.split("<li ").find((i) => i.includes(">vault</span>")) ?? "";
+    expect(item).toContain('aria-label="secured"');
+    expect(item).not.toContain(" · ");
+    expect(allGraphs(list).leftOut.secured).toBe(1);
   });
 });

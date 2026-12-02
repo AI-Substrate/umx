@@ -803,6 +803,16 @@ impl Services {
             .graph_index(&|dir| config.and_then(|c| c.repo_root(dir)))
     }
 
+    /// The loaded graphs' places in a list of graphs (repo and levels, [`umx_core::grouping`]), in `graph_list`'s
+    /// order, each repository found through `config`'s files port; without it no graph has a repo.
+    pub fn graph_groups(
+        &self,
+        config: Option<&ConfigServices>,
+    ) -> Vec<umx_core::grouping::Grouping> {
+        self.graph
+            .graph_groups(&|dir| config.and_then(|c| c.repo_root(dir)))
+    }
+
     pub fn graph_index_in(
         &self,
         ctx: &Ctx,

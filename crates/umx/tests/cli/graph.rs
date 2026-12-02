@@ -4685,3 +4685,107 @@ fn hubs_are_served_to_the_view_and_listed_in_the_guide() {
     ]);
     assert_eq!((exit, env.errors[0].code()), (1, "reserved_name"));
 }
+
+/// Graph groups: `graph list` and `graph list --all` place each graph under its repository (a `.git` folder, or a
+/// `.git` file as a worktree has), then at most two folder levels below the folders its repository's graphs share,
+/// skipping `graph`/`graphs`. A valid `ontology.group` replaces the levels (an unloaded graph's only while it is
+/// open); an invalid one is a `umx check` row; a graph in no repository has none.
+#[test]
+fn graph_list_groups_graphs_by_repo_and_folder() {
+    let mut home = Home::new("groups");
+    home.start();
+    fs::create_dir_all(home.path.join("notes/.git")).unwrap();
+    fs::create_dir_all(home.path.join("wt")).unwrap();
+    fs::write(home.path.join("wt/.git"), "gitdir: ../notes/.git\n").unwrap();
+    let make = |folder: &str, alias: &str, flags: &[&str]| -> String {
+        let path = home.path.join(folder).display().to_string();
+        let mut args = vec!["graph", "new", path.as_str(), "--alias", alias];
+        args.extend_from_slice(flags);
+        home.ok(&args);
+        path
+    };
+    make("notes/docs/FY27/North/day1/graph", "north_d1", &[]);
+    make("notes/docs/FY27/North/day2/graph", "north_d2", &[]);
+    make("notes/docs/FY27/South/graphs/south", "south", &[]);
+    make("notes/docs/shared/graph", "shared_one", &[]);
+    let picked = make("notes/docs/odd/graph", "picked", &[]);
+    let bad = make("notes/docs/bad/graph", "bad", &[]);
+    let vault = make("notes/docs/vault/graph", "vault", &["--secured"]);
+    make("wt/g1/graph", "wt_one", &[]);
+    make("loose/graph", "loose", &[]);
+    edit_graph_json(&picked, |v| {
+        v["ontology"]["group"] = json!(" Picked / Here ")
+    });
+    edit_graph_json(&bad, |v| v["ontology"]["group"] = json!("A/B/C"));
+    edit_graph_json(&vault, |v| v["ontology"]["group"] = json!("Vault words"));
+    home.ok(&["graph", "unload", "picked"]);
+    home.ok(&["graph", "unload", "vault"]);
+
+    let notes = real(&home.path.join("notes").display().to_string());
+    let place = |row: &Value| {
+        (
+            row["repo"].clone(),
+            row["repo_name"].clone(),
+            row["group"].clone(),
+        )
+    };
+    let all = home.ok(&["graph", "list", "--all"]);
+    let expected = [
+        ("north_d1", json!("notes"), json!(["FY27", "North"])),
+        ("north_d2", json!("notes"), json!(["FY27", "North"])),
+        ("south", json!("notes"), json!(["FY27", "South"])),
+        ("shared_one", json!("notes"), json!(["shared"])),
+        ("bad", json!("notes"), json!(["bad"])),
+        // Unloaded and open: its graph.json's group, trimmed.
+        ("picked", json!("notes"), json!(["Picked", "Here"])),
+        // Unloaded and secured: its repo (above the path it shows), never its own group.
+        ("vault", json!("notes"), json!(["vault"])),
+        ("wt_one", json!("wt"), json!([])),
+        ("loose", Value::Null, json!([])),
+    ];
+    for (alias, name, group) in &expected {
+        let row = indexed(&all, alias);
+        assert_eq!(
+            (&row["repo_name"], &row["group"]),
+            (name, group),
+            "{alias}: {row}"
+        );
+    }
+    assert_eq!(indexed(&all, "south")["repo"], notes);
+    assert_eq!(
+        indexed(&all, "wt_one")["repo"],
+        real(&home.path.join("wt").display().to_string())
+    );
+    assert!(!all.to_json().contains("Vault words"), "{}", all.to_json());
+    let columns = all.data["columns"].as_array().unwrap();
+    assert!(columns.contains(&json!("repo_name")) && columns.contains(&json!("group")));
+
+    // Loaded, `graph list` places the same graphs the same way.
+    home.ok(&["graph", "load", picked.as_str(), "--as", "picked"]);
+    let list = home.ok(&["graph", "list"]);
+    for alias in ["north_d1", "south", "picked", "wt_one", "loose"] {
+        let row = list.data["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["alias"] == alias)
+            .unwrap()
+            .clone();
+        assert_eq!(place(&row), place(&indexed(&all, alias)), "{alias}: {row}");
+    }
+
+    let (check, _) = home.umx(&["check", "--graph", "bad"]);
+    let kinds: Vec<&str> = check.data["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"group_invalid"), "{}", check.to_json());
+    let (check, _) = home.umx(&["check", "--graph", "picked"]);
+    assert!(
+        !check.to_json().contains("group_invalid"),
+        "{}",
+        check.to_json()
+    );
+}

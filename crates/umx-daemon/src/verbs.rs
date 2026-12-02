@@ -2270,41 +2270,7 @@ fn read_in(services: &Services, request: &Request, ctx: Ctx) -> Envelope {
         Op::GraphList {
             all: false,
             graphfile: None,
-        } => {
-            let rows: Vec<Value> = services
-                .graph_list_in(&ctx)
-                .into_iter()
-                .map(|g| {
-                    json!({
-                        "alias": g.alias, "id": g.id.to_text(), "path": g.path, "nodes": g.nodes, "edges": g.edges,
-                        "kept_lines": g.kept_lines, "last_used": g.last_used, "unloads_in_s": g.unloads_in_s,
-                        "embedding": embedding_json(g.embedding.as_ref()),
-                        "effective_policy": g.policy.effective.name(),
-                            "effective_visibility": g.policy.effective.visibility.as_str(),
-                            "effective_embedder": g.policy.effective.embedder.as_str(), "downgraded": g.policy.downgraded_at,
-                        "vectors_pending": g.vectors_pending, "vectors_held": g.vectors_held,
-                    })
-                })
-                .collect();
-            let columns = [
-                "alias",
-                "id",
-                "path",
-                "nodes",
-                "edges",
-                "kept_lines",
-                "last_used",
-                "unloads_in_s",
-                "embedding",
-                "effective_policy",
-                "effective_visibility",
-                "effective_embedder",
-                "downgraded",
-                "vectors_pending",
-                "vectors_held",
-            ];
-            Envelope::ok(command, list(&columns, rows, None))
-        }
+        } => graph_list(services, None, request),
         Op::ResourceShow { node } => reply(
             command,
             services.resource_show(&ctx, node),
@@ -3085,6 +3051,55 @@ fn read_in(services: &Services, request: &Request, ctx: Ctx) -> Envelope {
     }
 }
 
+/// `graph list`: the loaded graphs, each with its repository and levels ([`umx_core::grouping`]). `config` finds each
+/// graph's repository; without it `repo` is null and no graph has levels from its folders.
+pub fn graph_list(
+    services: &Services,
+    config: Option<&ConfigServices>,
+    request: &Request,
+) -> Envelope {
+    let command = request.command.as_str();
+    let groups = services.graph_groups(config);
+    let rows: Vec<Value> = services
+        .graph_list_in(&ctx(request))
+        .into_iter()
+        .zip(groups)
+        .map(|(g, place)| {
+            json!({
+                "alias": g.alias, "id": g.id.to_text(), "path": g.path, "nodes": g.nodes, "edges": g.edges,
+                "kept_lines": g.kept_lines, "last_used": g.last_used, "unloads_in_s": g.unloads_in_s,
+                "embedding": embedding_json(g.embedding.as_ref()),
+                "effective_policy": g.policy.effective.name(),
+                "effective_visibility": g.policy.effective.visibility.as_str(),
+                "effective_embedder": g.policy.effective.embedder.as_str(), "downgraded": g.policy.downgraded_at,
+                "vectors_pending": g.vectors_pending, "vectors_held": g.vectors_held,
+                "repo": place.repo, "repo_name": place.repo_name, "group": place.group,
+            })
+        })
+        .collect();
+    let columns = [
+        "alias",
+        "id",
+        "path",
+        "nodes",
+        "edges",
+        "kept_lines",
+        "last_used",
+        "unloads_in_s",
+        "embedding",
+        "effective_policy",
+        "effective_visibility",
+        "effective_embedder",
+        "downgraded",
+        "vectors_pending",
+        "vectors_held",
+        "repo",
+        "repo_name",
+        "group",
+    ];
+    Envelope::ok(command, list(&columns, rows, None))
+}
+
 /// `graph list --all` (req-116): every loaded graph as `graph list` shows it, then every graph this machine's index
 /// knows that is not loaded. `config` finds each open graph's repository; without it `repo` is null.
 pub fn graph_index(
@@ -3101,7 +3116,8 @@ pub fn graph_index(
             json!({
                 "alias": r.alias, "id": r.id.to_text(), "path": r.path, "state": r.state,
                 "folder": r.folder.as_str(), "last_loaded": r.last_loaded, "nodes": r.nodes, "edges": r.edges,
-                "model": r.model, "policy": r.policy.name(), "repo": r.repo, "reload": r.reload.as_str(),
+                "model": r.model, "policy": r.policy.name(), "repo": r.repo, "repo_name": r.repo_name,
+                "group": r.group, "reload": r.reload.as_str(),
                 "last_used": r.loaded.as_ref().map(|g| &g.last_used),
                 "unloads_in_s": r.loaded.as_ref().and_then(|g| g.unloads_in_s),
             })
@@ -3119,6 +3135,8 @@ pub fn graph_index(
         "model",
         "policy",
         "repo",
+        "repo_name",
+        "group",
         "reload",
         "last_used",
         "unloads_in_s",
