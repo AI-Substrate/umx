@@ -4682,7 +4682,7 @@ impl Fill {
     }
 
     /// A path; characters outside `[A-Za-z0-9._/+~:-]` become `?` (folder names are untrusted). On Windows it is
-    /// first written as GraphDir keeps it, `C:/Users/...` (no `\\?\` prefix, forward slashes), so its separators
+    /// first written as GraphDir keeps it, `C:/<home>/...` (no `\\?\` prefix, forward slashes), so its separators
     /// survive.
     pub fn path(path: &std::path::Path) -> Fill {
         let text = path.display().to_string();
