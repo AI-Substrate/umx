@@ -111,16 +111,17 @@ fn a_listener_end_that_wrote_and_closed_is_still_read_to_its_end() {
     assert_eq!(got, reply);
 }
 
-/// Review (PR 101): a reply bigger than a chunk, written as the daemon's write_reply does (each write at most 250
-/// ms, the whole by a long deadline), to a reader that stalls past those slices, then shut and dropped, arrives
-/// whole: a write never says bytes went that are still waiting for the shutdown.
+/// Review (PR 101): a reply of several chunks, written as the daemon's write_reply does (each write at most 250 ms,
+/// the whole by a long deadline), to a reader that stalls and then reads slowly, so a chunk takes longer than a slice
+/// and a write is cut off part way, then shut and dropped, arrives whole: a write never says bytes went that are
+/// still waiting for the shutdown.
 #[test]
-fn a_big_reply_to_a_stalled_reader_arrives_whole_after_shutdown() {
+fn a_big_reply_to_a_slow_reader_arrives_whole_after_shutdown() {
     let path = fresh("stall");
     let listener = Listener::bind(&path).unwrap();
     let mut c = Stream::connect(&path).unwrap();
     let s = listener.accept().unwrap();
-    let reply: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+    let reply: Vec<u8> = (0..4 * 64 * 1024u32).map(|i| (i % 251) as u8).collect();
     let sent = reply.clone();
     let writer = std::thread::spawn(move || {
         let mut s = s;
@@ -139,9 +140,18 @@ fn a_big_reply_to_a_stalled_reader_arrives_whole_after_shutdown() {
         }
         let _ = s.shutdown(Shutdown::Both);
     });
-    std::thread::sleep(Duration::from_millis(1_000));
+    std::thread::sleep(Duration::from_millis(300));
+    // About 80 KiB/s: a 64 KiB chunk takes about 0.8 s, past every 250 ms slice.
     let mut got = Vec::new();
-    c.read_to_end(&mut got).unwrap();
+    let mut piece = [0u8; 4096];
+    loop {
+        let n = c.read(&mut piece).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&piece[..n]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
     writer.join().unwrap();
     assert_eq!(got.len(), reply.len());
     assert!(got == reply, "the reply's bytes changed");
