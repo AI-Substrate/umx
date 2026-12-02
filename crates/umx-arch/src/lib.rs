@@ -1743,6 +1743,14 @@ fn identity_test_attribute(body: &[String]) -> bool {
     false
 }
 
+/// A path inside a crate with `/` between its parts on every OS, as rules.toml's `except` rows write it.
+fn slashed(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// std::process::Command only in adapter crates and tools (ws009 s2, architect): everywhere else a process is
 /// started through a port. Shipped source only (src/): tests/, `#[cfg(test)]` items and build scripts (build-time
 /// tooling, such as the commit stamp) are skipped. A fn in `except` is let through by file and name, so a second
@@ -1752,7 +1760,7 @@ fn command_in_adapters(root: &Path, rule: &Rule, ws: &[Package]) -> Vec<Violatio
     for p in ws.iter().filter(|p| !matches_any(&rule.allow, &p.name)) {
         for f in rust_files(&p.dir.join("src")) {
             let toks = without_test_items(&tokens(&fs::read_to_string(&f).unwrap_or_default()));
-            let file = f.strip_prefix(&p.dir).unwrap_or(&f).display().to_string();
+            let file = slashed(f.strip_prefix(&p.dir).unwrap_or(&f));
             for (at, func) in process_commands(&toks) {
                 let excepted = rule.except.iter().any(|e| {
                     e.file == format!("{}/{file}", p.name)
@@ -1791,7 +1799,7 @@ fn fs_in_adapters(root: &Path, rule: &Rule, ws: &[Package]) -> Vec<Violation> {
         // Names for std are crate-wide: one file's alias is reached from another as crate::s, super::s or m::s (F119).
         let names = std_names(files.iter().map(|(_, toks)| toks.as_slice()));
         for (f, toks) in files {
-            let file = f.strip_prefix(&p.dir).unwrap_or(&f).display().to_string();
+            let file = slashed(f.strip_prefix(&p.dir).unwrap_or(&f));
             for (at, func, what) in fs_uses(&toks, &names) {
                 let excepted = rule.except.iter().any(|e| {
                     e.file == format!("{}/{file}", p.name)
