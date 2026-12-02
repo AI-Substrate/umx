@@ -918,7 +918,7 @@ pub use run_key::RunKey;
 mod run_key {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     use umx_core::ports::{ServiceError, ServiceManager, ServiceSpec, ServiceState};
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -1178,23 +1178,19 @@ mod run_key {
                 .append(true)
                 .open(self.home.join("daemon.log"))
                 .map_err(failed("open daemon.log"))?;
-            let err = log.try_clone().map_err(failed("open daemon.log"))?;
             let mut command = Command::new(program);
             command
                 .args(["daemon", "start", "--service"])
                 .env("UMX_HOME", &self.home)
-                .env("UMX_SERVICE_CHILD", "1")
-                .stdin(Stdio::null())
-                .stdout(log)
-                .stderr(err);
+                .env("UMX_SERVICE_CHILD", "1");
             let job = match Job::open(&self.job_name()).map_err(failed("open the umx job"))? {
                 Some(job) => job,
                 None => {
                     Job::new(false, Some(&self.job_name())).map_err(failed("make the umx job"))?
                 }
             };
-            let child =
-                crate::sys::spawn_detached(&mut command).map_err(failed("start the umx daemon"))?;
+            let child = crate::sys::spawn_detached(&command, Some(&log))
+                .map_err(failed("start the umx daemon"))?;
             // The daemon holds a handle to its own job, so the job's name (its pid for status, and the stop for
             // restart and uninstall) outlives this process.
             if let Err(e) = job.assign(&child).and_then(|()| job.give_to(&child)) {
