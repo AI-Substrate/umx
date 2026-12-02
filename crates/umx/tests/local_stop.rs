@@ -133,7 +133,7 @@ fn a_stop_with_a_local_model_loaded_applies_its_writes_then_exits_cleanly() {
     if !model_present() {
         return;
     }
-    let home = PathBuf::from(format!("/tmp/umx-ls-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("umx-ls-{}", std::process::id()));
     let _ = fs::remove_dir_all(&home);
     fs::create_dir_all(&home).unwrap();
     let log = home.join("daemon.err");

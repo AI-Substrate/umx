@@ -31,6 +31,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+/// Windows: a child in a process group of its own, so the terminal's Ctrl-C reaches umx only.
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,14 +90,16 @@ pub struct SystemUiHost {
     opener: Opener,
     /// `/bin/kill`, by absolute path, for signalling a process group (std signals one process only).
     kill: PathBuf,
-    /// This process's effective uid, for the run folder check.
+    /// This process's effective uid, for the run folder check (Unix; Windows folders inherit the profile ACL).
+    #[cfg_attr(windows, allow(dead_code))]
     uid: Option<u32>,
     /// Redirect pages this host wrote, removed when it is dropped (never another process's).
     pages: Mutex<Vec<PathBuf>>,
     /// The servers this host started and has not yet seen end, by id. Dropping the host stops them.
     servers: Mutex<BTreeMap<u64, SystemUiServer>>,
     next: AtomicU64,
-    /// `ps`, by absolute path.
+    /// `ps`, by absolute path (Unix; Windows asks the process itself).
+    #[cfg_attr(windows, allow(dead_code))]
     ps: PathBuf,
     /// umx's owner-only run folder, where a detached child's report socket goes.
     run_dir: Option<PathBuf>,
@@ -277,7 +283,7 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], UiError> {
 #[cfg(windows)]
 fn random_bytes<const N: usize>() -> Result<[u8; N], UiError> {
     let mut bytes = [0u8; N];
-    win::random(&mut bytes)
+    crate::sys::random_bytes(&mut bytes)
         .map_err(|e| UiError::Code(format!("BCryptGenRandom ({:?})", e.kind())))?;
     Ok(bytes)
 }
@@ -393,7 +399,7 @@ struct SystemUiServer {
     kill: PathBuf,
     /// Windows: the job the server and its children run in; closing it kills them all.
     #[cfg(windows)]
-    job: Option<win::Job>,
+    job: Option<crate::sys::Job>,
     done: bool,
     /// What the server says after its ready line: answers to launch codes.
     heard: Option<mpsc::Receiver<Said>>,
@@ -405,7 +411,7 @@ impl SystemUiServer {
     #[cfg(windows)]
     fn kill_group(&self) {
         if let Some(job) = &self.job {
-            job.kill();
+            let _ = job.terminate();
         }
     }
 
@@ -493,14 +499,16 @@ impl UiHost for SystemUiHost {
         command.process_group(0);
         // Its own process group, so the terminal's Ctrl-C reaches umx only.
         #[cfg(windows)]
-        command.creation_flags(win::CREATE_NEW_PROCESS_GROUP);
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         let mut child = spawn_retrying(&mut command).map_err(|e| match e.kind() {
             ErrorKind::NotFound => UiError::Start(format!("{} not found", launch.node)),
             k => UiError::Start(format!("{} could not start ({k:?})", launch.node)),
         })?;
         // Before anything else can start in it: a child node starts later is in the job too.
         #[cfg(windows)]
-        let job = win::Job::holding(&child).ok();
+        let job = crate::sys::Job::new(true, None)
+            .and_then(|job| job.assign(&child).map(|()| job))
+            .ok();
         let stdout = child.stdout.take().expect("stdout is piped");
         let mut server = SystemUiServer {
             stdin: child.stdin.take(),
@@ -659,10 +667,13 @@ impl UiHost for SystemUiHost {
                 Ok(())
             });
         }
-        // No console and a process group of its own: closing this terminal or its Ctrl-C does not reach it.
+        // No console, a process group of its own and, where allowed, out of this terminal's job: closing the
+        // terminal or its Ctrl-C does not reach it.
+        #[cfg(unix)]
+        let spawned = spawn_retrying(&mut command);
         #[cfg(windows)]
-        command.creation_flags(win::DETACHED_PROCESS | win::CREATE_NEW_PROCESS_GROUP);
-        let mut child = spawn_retrying(&mut command).map_err(|e| match e.kind() {
+        let spawned = crate::sys::spawn_detached(&mut command);
+        let mut child = spawned.map_err(|e| match e.kind() {
             ErrorKind::NotFound => UiError::Start(format!("{exe} not found")),
             k => UiError::Start(format!("{exe} could not start ({k:?})")),
         })?;
@@ -726,7 +737,8 @@ impl UiHost for SystemUiHost {
         if pid == 0 || pid == std::process::id() {
             return Err(UiError::Start(format!("pid {pid} is not one umx signals")));
         }
-        win::terminate(pid).map_err(|e| UiError::Start(format!("pid {pid} ({:?})", e.kind())))
+        crate::sys::terminate_pid(pid)
+            .map_err(|e| UiError::Start(format!("pid {pid} ({:?})", e.kind())))
     }
 
     #[cfg(unix)]
@@ -869,34 +881,18 @@ fn read_report(stream: Stream) -> std::io::Result<Vec<u8>> {
     Ok(said)
 }
 
-/// Windows calls for the view host, each in a small wrapper.
+/// Windows: a process as `umx ui` records it (security D3), from the system adapter's process identity and the
+/// command line.
 #[cfg(windows)]
 mod win {
-    use std::io;
-    use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
 
     use umx_core::ports::UiProcess;
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationProcess, ProcessCommandLineInformation,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING};
-    use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-    };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess,
-    };
-
-    pub(super) const DETACHED_PROCESS: u32 = 0x0000_0008;
-    pub(super) const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     struct Handle(HANDLE);
 
@@ -907,72 +903,12 @@ mod win {
         }
     }
 
-    fn open(pid: u32, access: u32) -> io::Result<Handle> {
-        // SAFETY: plain arguments; the handle is closed by `Handle`.
-        let h = unsafe { OpenProcess(access, 0, pid) };
-        if h.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Handle(h))
-        }
-    }
-
-    pub(super) fn random(bytes: &mut [u8]) -> io::Result<()> {
-        let len = u32::try_from(bytes.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // SAFETY: the system RNG writes `len` bytes into `bytes`.
-        let status = unsafe {
-            BCryptGenRandom(
-                null_mut(),
-                bytes.as_mut_ptr(),
-                len,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!("NTSTATUS {status:#x}")))
-        }
-    }
-
-    pub(super) fn terminate(pid: u32) -> io::Result<()> {
-        let h = open(pid, PROCESS_TERMINATE)?;
-        // SAFETY: a handle opened with PROCESS_TERMINATE.
-        if unsafe { TerminateProcess(h.0, 1) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-
-    /// When `pid` started (its creation time, 100 ns since 1601) and its command line, with the program shown as its
+    /// When `pid` started (creation time, 100 ns ticks since 1601) and its command line, the program shown as its
     /// file name only, so a path with spaces in it reads as one word.
     pub(super) fn process(pid: u32) -> Option<UiProcess> {
-        let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-        let zero = FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        };
-        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-        // SAFETY: four FILETIMEs to fill, from a handle with query rights.
-        if unsafe { GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
-            return None;
-        }
-        let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        let mut image = vec![0u16; 32_768];
-        let mut len = image.len() as u32;
-        // SAFETY: `image` holds `len` wide characters.
-        if unsafe { QueryFullProcessImageNameW(h.0, 0, image.as_mut_ptr(), &mut len) } == 0 {
-            return None;
-        }
-        let image = String::from_utf16_lossy(&image[..len as usize]);
-        let program = image
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(&image)
-            .to_string();
-        let line = command_line(&h)?;
-        let rest = after_program(&line);
+        let (started, image) = crate::sys::process_identity(pid).ok()??;
+        let program = image.file_name()?.to_string_lossy().into_owned();
+        let rest = command_line(pid).map(|line| after_program(&line).to_string())?;
         Some(UiProcess {
             started: started.to_string(),
             argv: if rest.is_empty() {
@@ -983,7 +919,15 @@ mod win {
         })
     }
 
-    fn command_line(h: &Handle) -> Option<String> {
+    /// The documented ProcessCommandLineInformation class (Windows 8.1+): query rights only, no reads of the
+    /// process's memory.
+    fn command_line(pid: u32) -> Option<String> {
+        // SAFETY: plain arguments; the handle is closed by `Handle`.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        let h = Handle(h);
         let mut len = 0u32;
         // SAFETY: asks for the size only.
         unsafe {
@@ -1024,46 +968,6 @@ mod win {
                 .map_or("", |(_, rest)| rest),
         };
         rest.trim()
-    }
-
-    /// A job object that kills every process in it when it is closed.
-    pub(super) struct Job(Handle);
-
-    // SAFETY: a kernel handle may be used and closed from any thread.
-    unsafe impl Send for Job {}
-
-    impl Job {
-        pub(super) fn holding(child: &Child) -> io::Result<Job> {
-            // SAFETY: an unnamed job with default security; closed by `Handle`.
-            let h = unsafe { CreateJobObjectW(null(), null()) };
-            if h.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let job = Job(Handle(h));
-            // SAFETY: plain data; zero is the documented empty limit set.
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            // SAFETY: the struct and its size, for this class.
-            let set = unsafe {
-                SetInformationJobObject(
-                    job.0.0,
-                    JobObjectExtendedLimitInformation,
-                    (&raw const limits).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            // SAFETY: the child's process handle, valid while `child` lives.
-            if set == 0 || unsafe { AssignProcessToJobObject(job.0.0, child.as_raw_handle()) } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(job)
-        }
-
-        pub(super) fn kill(&self) {
-            // SAFETY: a job handle this host owns.
-            unsafe { TerminateJobObject(self.0.0, 1) };
-        }
     }
 
     #[cfg(test)]

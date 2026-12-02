@@ -10,8 +10,12 @@ fn lifecycle_with_an_owner_only_socket() {
     let ready = home.start();
     assert_eq!(ready.status, Status::Ok);
     assert_eq!(ready.data["socket"], home.socket().display().to_string());
-    assert_eq!(mode(&home.path.join("run")), 0o700);
-    assert_eq!(mode(&home.socket()), 0o600);
+    // Windows: the folder inherits the profile's ACL and the pipe's owner-only check is in umx-conn's tests.
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&home.path.join("run")), 0o700);
+        assert_eq!(mode(&home.socket()), 0o600);
+    }
 
     let (status, exit) = home.umx(&["daemon", "status"]);
     assert_eq!((exit, &status.data["running"]), (0, &true.into()));
@@ -36,6 +40,8 @@ fn lifecycle_with_an_owner_only_socket() {
                 "vector_cache": "fs.graph-files",
                 "service_manager": if cfg!(target_os = "macos") {
                     "launchd.service-manager"
+                } else if cfg!(windows) {
+                    "run-key.service-manager"
                 } else {
                     "systemd.service-manager"
                 },
@@ -308,15 +314,19 @@ fn graph_text_cannot_drive_the_terminal() {
     assert!(list.contains("evil row title"), "{list}");
 }
 
+// Unix only: a socket file left by a killed daemon exists only on Unix; a pipe goes with its process.
+#[cfg(unix)]
 #[test]
 fn a_stale_socket_does_not_block_start() {
     let mut home = Home::new("stale");
     home.run_dir(0o700);
-    drop(UnixListener::bind(home.socket()).unwrap());
+    drop(umx_conn::Listener::bind(&home.socket()).unwrap());
     assert!(home.socket().exists());
     assert_eq!(home.start().status, Status::Ok);
 }
 
+// Unix only: the 104-byte path cap and a non-socket file at the path are Unix socket causes.
+#[cfg(unix)]
 #[test]
 fn socket_unavailable_names_each_cause() {
     let long = Home::new(&"x".repeat(100));
@@ -420,6 +430,8 @@ fn already_running_names_the_pid() {
     );
 }
 
+// Unix only: drives the dev-restart shell script.
+#[cfg(unix)]
 #[test]
 fn dev_restart_replaces_a_running_daemon_with_the_new_build() {
     let home = Home::new("dev");
@@ -436,6 +448,8 @@ fn dev_restart_replaces_a_running_daemon_with_the_new_build() {
     assert_eq!(status.data["running"], true);
 }
 
+// Unix only: drives the dev-restart shell script and the launchd/systemd stand-ins.
+#[cfg(unix)]
 #[test]
 fn dev_restart_reinstalls_the_service_so_the_new_build_runs() {
     let home = Home::new("dev-svc");
@@ -481,6 +495,8 @@ fn dev_restart_reinstalls_the_service_so_the_new_build_runs() {
     assert_eq!(home.argv().matches(starts).count(), 2, "{}", home.argv());
 }
 
+// Unix only: drives the dev-restart shell script and a group-open run folder.
+#[cfg(unix)]
 #[test]
 fn dev_restart_fails_loudly_when_the_daemon_cannot_start() {
     let home = Home::new("devfail");
@@ -740,11 +756,13 @@ fn doctor_in_a_binary_install_prints_the_service_and_pinned_skill_commands() {
     }
 }
 
+// Unix only: stale socket files and mode bits are Unix; Windows folders inherit the profile ACL.
+#[cfg(unix)]
 #[test]
 fn doctor_fix_removes_a_stale_socket_and_tightens_modes_and_nothing_else() {
     let home = Home::new("doc-fix");
     home.owner_only();
-    drop(UnixListener::bind(home.socket()).unwrap());
+    drop(umx_conn::Listener::bind(&home.socket()).unwrap());
     fs::set_permissions(&home.path, fs::Permissions::from_mode(0o755)).unwrap();
     home.run_dir(0o750);
     let config = home.path.join("config.toml");
@@ -796,6 +814,8 @@ fn doctor_takes_only_fix() {
     );
 }
 
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn install_runs_this_umx_reinstall_upgrades_and_uninstall_leaves_nothing() {
     let home = Home::new("svc");
@@ -847,6 +867,8 @@ fn a_service_start_stands_aside_for_a_running_daemon_and_a_hand_start_still_refu
     assert_eq!(exit, 1);
 }
 
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn doctor_fix_restarts_a_stale_service_daemon_through_the_service_manager() {
     let home = Home::new("svc-fix");
@@ -1006,6 +1028,8 @@ fn version_flags_are_umx_version() {
 
 /// Review B1: a service file umx cannot read back is unreadable (degraded), on either OS's format; a valid file for
 /// another program stays the informational doctor_service_elsewhere (its trigger is the control).
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn doctor_calls_an_unparseable_service_file_unreadable() {
     let mut home = Home::new("svc-garbage");
@@ -1035,6 +1059,8 @@ fn doctor_calls_an_unparseable_service_file_unreadable() {
 /// F58: `umx daemon service` reports the installed service from launchd or systemd alone. With no daemon, and
 /// with a daemon that takes requests but never answers (status then fails with no `service`, as before), it shows
 /// `installed: true`, exit 0. When the service manager cannot be read it fails with service_failed.
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn daemon_service_shows_the_installed_service_without_the_daemon() {
     let home = Home::new("svc-view");
@@ -1048,10 +1074,10 @@ fn daemon_service_shows_the_installed_service_without_the_daemon() {
     shown(&home);
     // A daemon that takes the request and closes without a reply.
     home.owner_only();
-    let listener = UnixListener::bind(home.socket()).unwrap();
+    let listener = umx_conn::Listener::bind(&home.socket()).unwrap();
     fs::set_permissions(home.socket(), fs::Permissions::from_mode(0o600)).unwrap();
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        for stream in std::iter::from_fn(|| listener.accept().ok()) {
             drop(stream);
         }
     });
@@ -1071,6 +1097,8 @@ fn daemon_service_shows_the_installed_service_without_the_daemon() {
     issue(&env, Code::ServiceFailed);
 }
 
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn a_failing_service_tool_is_reported_and_uninstall_leaves_the_service_alone() {
     let home = Home::new("svc-toolfail");
@@ -1101,6 +1129,8 @@ fn a_failing_service_tool_is_reported_and_uninstall_leaves_the_service_alone() {
 
 /// F46: a hand-started daemon restarts in place: the same pid, every acknowledged write kept, its start flags kept,
 /// and no socket of the old process left open in the new one.
+// Unix only: in place means exec (same pid, fd count); Windows starts a new process.
+#[cfg(unix)]
 #[test]
 fn daemon_restart_replaces_a_hand_started_daemon_in_place() {
     let mut home = Home::new("restart");
@@ -1132,7 +1162,7 @@ fn daemon_restart_replaces_a_hand_started_daemon_in_place() {
 fn an_idle_client_during_a_restart_is_not_left_hanging() {
     let mut home = Home::new("restart-idle");
     home.start();
-    let mut idle = UnixStream::connect(home.socket()).unwrap();
+    let mut idle = umx_conn::Stream::connect(&home.socket()).unwrap();
     idle.set_read_timeout(Some(Duration::from_secs(15)))
         .unwrap();
     let (env, exit) = home.umx(&["daemon", "restart"]);
@@ -1165,6 +1195,8 @@ fn daemon_restart_never_starts_a_daemon_from_nothing() {
 }
 
 /// F46: a loaded service restarts through the service manager, never by hand.
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn daemon_restart_goes_through_the_service_manager_when_installed() {
     let home = Home::new("restart-svc");
@@ -1191,6 +1223,8 @@ fn daemon_restart_goes_through_the_service_manager_when_installed() {
 /// ws012 s3b B1: the harness has ALL of a command's output once it exits, whoever still holds its writer and however
 /// late it reads. Staged, not timed: a holder keeps the writer open for 120 s, and nothing reads until the command
 /// has exited (a [`Captured`] reads only then). A reply bigger than a pipe proves no reader was needed meanwhile.
+// Unix only: the stand-in holder is stopped with /bin/kill.
+#[cfg(unix)]
 #[test]
 fn output_is_whole_once_umx_exits_with_its_writer_held_and_no_reader_until_then() {
     let mut home = Home::new("writer-held");
@@ -1207,6 +1241,8 @@ fn output_is_whole_once_umx_exits_with_its_writer_held_and_no_reader_until_then(
 /// ws012 s3b B1, the control: the same stand-in and the same late reader on a pipe, the medium 790c090 read through.
 /// A pipe's output is whole only if a reader keeps up while the command runs: read late, the command cannot even
 /// finish writing, so the bound fails it. That dependence on when the reader runs is what the files remove.
+// Unix only: the stand-in holder is stopped with /bin/kill.
+#[cfg(unix)]
 #[test]
 #[should_panic(expected = "did not finish within 2 s")]
 fn a_pipe_read_only_after_exit_never_has_the_whole_reply() {
@@ -1230,6 +1266,8 @@ fn a_pipe_read_only_after_exit_never_has_the_whole_reply() {
 }
 
 /// ws012 s3b: a planted hang fails at the bound, naming the command, instead of hanging the suite.
+// Unix only: plants /bin/sleep.
+#[cfg(unix)]
 #[test]
 #[should_panic(expected = "/bin/sleep [\"60\"] did not finish within 1 s")]
 fn a_command_that_never_finishes_fails_at_the_bound() {
@@ -1241,6 +1279,8 @@ fn a_command_that_never_finishes_fails_at_the_bound() {
 }
 
 /// ws012 s3b: a daemon that never prints its ready line fails at the bound, naming it.
+// Unix only: plants /bin/sleep.
+#[cfg(unix)]
 #[test]
 #[should_panic(expected = "stand-in daemon printed no")]
 fn a_daemon_that_never_gets_ready_fails_at_the_bound() {
@@ -1254,6 +1294,8 @@ fn a_daemon_that_never_gets_ready_fails_at_the_bound() {
 
 /// Review B1: the service runs another UMX_HOME, so restarting this home's hand-started daemon happens in
 /// place and leaves that service alone.
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn daemon_restart_leaves_a_service_for_another_home_alone() {
     let a = Home::new("restart-home-a");
@@ -1287,6 +1329,8 @@ fn daemon_restart_leaves_a_service_for_another_home_alone() {
 
 /// Review B2: a service that is installed and loaded but not running is not started: restart needs a
 /// running daemon (D13).
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn daemon_restart_does_not_start_a_stopped_service() {
     let home = Home::new("restart-stopped");
@@ -1301,6 +1345,8 @@ fn daemon_restart_does_not_start_a_stopped_service() {
 }
 
 /// Review B3: when the service cannot be inspected, restart says so and changes nothing.
+// Unix only: drives the launchd/systemd stand-in tools.
+#[cfg(unix)]
 #[test]
 fn daemon_restart_stops_when_the_service_cannot_be_inspected() {
     let mut home = Home::new("restart-inspect");
@@ -1324,10 +1370,10 @@ fn daemon_restart_gives_up_on_a_trickling_daemon() {
     let home = Home::new("restart-trickle");
     home.owner_only();
     let status = home.healthy_status();
-    let listener = UnixListener::bind(home.socket()).unwrap();
+    let listener = umx_conn::Listener::bind(&home.socket()).unwrap();
     std::thread::spawn(move || {
         let mut statuses = 0;
-        for mut stream in listener.incoming().flatten() {
+        for mut stream in std::iter::from_fn(|| listener.accept().ok()) {
             let mut bytes = Vec::new();
             let _ = stream.read_to_end(&mut bytes);
             let command = Request::from_json(&bytes)
@@ -1407,9 +1453,9 @@ fn models_fetch_takes_one_name() {
 fn a_reply_that_stalls_gives_up_at_the_idle_limit() {
     let home = Home::new("reply-stall");
     home.owner_only();
-    let listener = UnixListener::bind(home.socket()).unwrap();
+    let listener = umx_conn::Listener::bind(&home.socket()).unwrap();
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
+        for mut stream in std::iter::from_fn(|| listener.accept().ok()) {
             let mut bytes = Vec::new();
             let _ = stream.read_to_end(&mut bytes);
             // Lifecycle requests (the teardown's `daemon stop`) get a closed stream at once.
@@ -1444,8 +1490,8 @@ fn a_reply_that_stalls_gives_up_at_the_idle_limit() {
 fn a_full_daemon_is_busy_but_answers_status() {
     let mut home = Home::new("busy");
     home.start();
-    let held: Vec<UnixStream> = (0..64)
-        .map(|_| UnixStream::connect(home.socket()).unwrap())
+    let held: Vec<umx_conn::Stream> = (0..64)
+        .map(|_| umx_conn::Stream::connect(&home.socket()).unwrap())
         .collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     let busy = loop {
@@ -1516,9 +1562,9 @@ fn replies_nobody_reads_do_not_pin_the_daemon() {
         built: "t".into(),
     };
     let ask = Request::new("daemon status", Vec::new(), build).to_json();
-    let held: Vec<UnixStream> = (0..72)
+    let held: Vec<umx_conn::Stream> = (0..72)
         .map(|_| {
-            let mut s = UnixStream::connect(home.socket()).unwrap();
+            let mut s = umx_conn::Stream::connect(&home.socket()).unwrap();
             s.write_all(ask.as_bytes()).unwrap();
             s.shutdown(std::net::Shutdown::Write).unwrap();
             s
@@ -1544,6 +1590,8 @@ fn replies_nobody_reads_do_not_pin_the_daemon() {
 /// F64 (architect note f:64): a client connecting in a tight loop while the daemon replaces itself is never carried
 /// into the new process. On macOS a connection accepted just as the image is replaced used to survive unread, so
 /// the new daemon held two sockets and restart's wait for it ran out.
+// Unix only: in place means exec (same pid, fd count); Windows starts a new process.
+#[cfg(unix)]
 #[test]
 fn clients_connecting_during_a_restart_are_not_carried_into_the_new_daemon() {
     let mut home = Home::new("restart-hammer");
@@ -1559,7 +1607,7 @@ fn clients_connecting_during_a_restart_are_not_carried_into_the_new_daemon() {
     let (env, exit) = std::thread::scope(|scope| {
         scope.spawn(|| {
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                if let Ok(mut s) = UnixStream::connect(&socket) {
+                if let Ok(mut s) = umx_conn::Stream::connect(&socket) {
                     let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
                     let _ = s.write_all(ask.as_bytes());
                     let _ = s.shutdown(std::net::Shutdown::Write);
@@ -1598,22 +1646,29 @@ fn graphs_come_back_after_a_daemon_restart() {
     let (other, gone, away) = (folder("other"), folder("gone"), folder("away"));
     home.ok(&["graph", "unload", "away"]);
     let file = home.path.join("registry/graphs.toml");
-    assert_eq!(
-        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(file.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(file.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
 
     let before = home.ok(&["daemon", "status"]);
     let restarted = home.ok(&["daemon", "restart"]);
+    // Windows has no exec, so its restart is a new process with a new pid.
+    #[cfg(unix)]
     assert_eq!(restarted.data["pid"], before.data["pid"], "in place");
+    #[cfg(windows)]
+    let _ = (restarted, before);
     assert_eq!(home.aliases(), ["demo", "gone", "other"]);
 
     fs::remove_dir_all(&gone).unwrap();

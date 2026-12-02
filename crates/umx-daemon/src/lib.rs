@@ -161,9 +161,11 @@ fn read_request(stream: &mut impl TimedRead, limits: ReadLimits) -> Result<Vec<u
     }
 }
 
+#[cfg(unix)]
 const TOO_LONG: &str = "the path is over the 104-byte limit; set UMX_HOME to a shorter path";
 const NOT_OWNER_ONLY: &str =
     "the run directory is open to other users or is not a plain directory; chmod 700 it";
+#[cfg(unix)]
 const NOT_YOURS: &str =
     "the run directory belongs to another user; remove it or set UMX_HOME to a folder you own";
 #[cfg(unix)]

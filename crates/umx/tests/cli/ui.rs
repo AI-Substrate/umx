@@ -4,6 +4,8 @@
 
 use super::*;
 
+// Unix only: it checks the password file is 0600; Windows files inherit the profile ACL.
+#[cfg(unix)]
 #[test]
 fn ui_lan_password_is_local_private_reused_and_rotated_without_a_daemon() {
     use std::os::unix::fs::PermissionsExt;
@@ -450,6 +452,8 @@ fn ui_open_sends_the_open_graphs_and_refuses_a_secured_one_with_its_next() {
 /// running, port, pid and when it started, never the graphs; `stop` ends it and its server; a daemon restart ends it
 /// too (the start id changed); and a supervisor killed with -9 takes its server down (the lifeline). Agents asking a
 /// view to open graphs are told what brings one up.
+// Unix only: the stand-in node is a shell script, checked and killed with /bin/kill.
+#[cfg(unix)]
 #[test]
 fn ui_detach_runs_the_view_in_the_background_until_stopped_or_the_daemon_restarts() {
     let mut home = Home::new("ui-detach");
@@ -583,6 +587,8 @@ fn ui_detach_runs_the_view_in_the_background_until_stopped_or_the_daemon_restart
 /// Review B1: launchers started at the same moment, in the background and in a terminal, against no
 /// ui.json, give exactly one view. The one that takes the view first runs; every other is refused with
 /// ui_already_running and its next before it starts a server.
+// Unix only: the stand-in node is a shell script.
+#[cfg(unix)]
 #[test]
 fn ui_launchers_started_together_give_exactly_one_view() {
     let mut home = Home::new("ui-race");
