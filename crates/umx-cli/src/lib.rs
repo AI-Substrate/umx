@@ -842,10 +842,12 @@ mod tests {
     fn fresh_socket(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let socket = PathBuf::from(format!(
-            "/tmp/umx-cli-{}-{n}-{name}.sock",
-            std::process::id()
-        ));
+        // /tmp keeps a Unix socket path short; Windows has no /tmp, and its path only names a pipe.
+        #[cfg(unix)]
+        let dir = PathBuf::from("/tmp");
+        #[cfg(windows)]
+        let dir = std::env::temp_dir();
+        let socket = dir.join(format!("umx-cli-{}-{n}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
         socket
     }
