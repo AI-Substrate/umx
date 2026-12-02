@@ -178,6 +178,7 @@ mod budget_tests {
         assert_eq!(budgets.token_tool, Duration::from_secs(10));
     }
 
+    #[cfg(unix)] // the stand-in pij-rs is a /bin/sh script
     #[test]
     fn expired_identity_work_returns_without_waiting_for_the_hard_deadline() {
         use std::fs;
@@ -226,6 +227,7 @@ mod tests {
     use super::*;
     use umx_fakes::FakeAgentIdentity;
 
+    #[cfg(unix)] // the stand-in pij-rs is a /bin/sh script
     #[test]
     fn a_slow_tool_falls_to_the_harness_within_the_whole_budget_and_the_write_succeeds() {
         use std::fs;
