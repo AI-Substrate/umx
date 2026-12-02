@@ -28,11 +28,11 @@ step() {
 }
 
 # First the crates that do not link llama.cpp, so the named-pipe and process tests report even while it does not build.
-step cargo test -p umx-conn -p umx-cli -p umx-adapter-system --locked
+step cargo test -p umx-conn -p umx-cli -p umx-adapter-system --locked --no-fail-fast
 step cargo build --workspace --all-targets --locked
 features="$(cargo run -q -p umx-arch --locked -- gate-features)" || features=
 step cargo clippy --workspace --all-targets --features "$features" --locked -- -D warnings
-step cargo test --workspace --exclude umx-arch --features umx/test-driver --locked
+step cargo test --workspace --exclude umx-arch --features umx/test-driver --locked --no-fail-fast
 step cargo test -p umx-compose --features stub --locked --test compose
 step cargo test -p umx-arch --locked -- --nocapture
 step cargo test -p umx --features stub --locked --test walkthrough
