@@ -175,6 +175,10 @@ jobs:
           rustc -vV
           host="$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')"
           [ "$host" = "$TARGET" ]
+      # llama.cpp's C and C++ build with clang-cl on Arm64 Windows, not cl.exe (scripts/windows-arm64-env says why).
+      - name: Arm64 C and C++ compiler
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        run: scripts/windows-arm64-env >> "$GITHUB_ENV"
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

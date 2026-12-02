@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Prints, as KEY=VALUE lines for $GITHUB_ENV, the build settings for aarch64-pc-windows-msvc: llama.cpp's ggml refuses
+# MSVC's cl.exe on Arm64 unless it tunes to the build machine (GGML_NATIVE=ON), which a release must not do, so its
+# C and C++ build with LLVM's clang-cl through Ninja instead, at ggml's portable armv8-a baseline. clang-cl needs the
+# MSVC and Windows SDK headers and libraries, which vcvarsall.bat arm64 sets (INCLUDE, LIB, LIBPATH); this runs it
+# once and prints those. Run in Git Bash on a Windows Arm64 machine with Visual Studio's C++ tools, LLVM and Ninja.
+#
+#   scripts/windows-arm64-env >> "$GITHUB_ENV"
+set -euo pipefail
+
+vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+[ -x "$vswhere" ] || { echo "windows-arm64-env: no vswhere.exe, so no Visual Studio" >&2; exit 1; }
+vs="$("$vswhere" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath | tr -d '\r')"
+[ -n "$vs" ] || { echo "windows-arm64-env: no Visual Studio with the Arm64 C++ tools" >&2; exit 1; }
+command -v clang-cl >/dev/null || { echo "windows-arm64-env: clang-cl (LLVM) is not on PATH" >&2; exit 1; }
+command -v ninja >/dev/null || { echo "windows-arm64-env: ninja is not on PATH" >&2; exit 1; }
+
+bat="$(mktemp -d)/vcvars.bat"
+trap 'rm -rf "$(dirname "$bat")"' EXIT
+printf '@call "%s\\VC\\Auxiliary\\Build\\vcvarsall.bat" arm64 >nul\r\n@if errorlevel 1 exit /b 1\r\n@set\r\n' "$(cygpath -w "$vs")" >"$bat"
+vars="$(cmd.exe //d //c "$(cygpath -w "$bat")" | tr -d '\r')"
+n=0
+for key in INCLUDE LIB LIBPATH; do
+    line="$(grep -i "^$key=" <<<"$vars" | head -1)" || true
+    [ -n "$line" ] || { echo "windows-arm64-env: vcvarsall.bat arm64 set no $key" >&2; exit 1; }
+    echo "$key=${line#*=}"
+    n=$((n + 1))
+done
+echo "CC_aarch64_pc_windows_msvc=clang-cl"
+echo "CXX_aarch64_pc_windows_msvc=clang-cl"
+echo "CMAKE_GENERATOR=Ninja"
+echo "windows-arm64-env: $n MSVC variables from $vs, clang-cl $(clang-cl --version | head -1 | tr -d '\r')" >&2

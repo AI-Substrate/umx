@@ -120,6 +120,10 @@ jobs:
           bin=target/release/umx
           if [[ "$TARGET" == *-windows-msvc ]]; then bin=target/release/umx.exe; fi
           echo "BIN=$bin" >> "$GITHUB_ENV"
+      # llama.cpp's C and C++ build with clang-cl on Arm64 Windows, not cl.exe (scripts/windows-arm64-env says why).
+      - name: Arm64 C and C++ compiler
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        run: scripts/windows-arm64-env >> "$GITHUB_ENV"
       # A release says when it was built as its commit's time in UTC, in `just dev`'s format: the same on every
       # target's build of one commit, so the cli and daemon of one release always match (docs/versioning.md).
       - name: Build
