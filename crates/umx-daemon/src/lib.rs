@@ -2347,7 +2347,7 @@ impl Daemon {
                 false,
             ),
             (Some(op), _, _) if op.is_config() => verbs::config(&self.config, request),
-            // req-116: each open graph's repository is found through the config files port.
+            // req-116: each graph's repository is found through the config files port (and its levels from it).
             (
                 Some(Op::GraphList {
                     all: true,
@@ -2357,6 +2357,17 @@ impl Daemon {
                 _,
             ) => match self.services.read() {
                 Ok(services) => verbs::graph_index(&services, Some(&self.config), request),
+                Err(_) => Envelope::fail(command, internal("writer_stopped")),
+            },
+            (
+                Some(Op::GraphList {
+                    all: false,
+                    graphfile: None,
+                }),
+                _,
+                _,
+            ) => match self.services.read() {
+                Ok(services) => verbs::graph_list(&services, Some(&self.config), request),
                 Err(_) => Envelope::fail(command, internal("writer_stopped")),
             },
             // A poisoned lock means a write panicked while holding it, maybe before the flag above was set.

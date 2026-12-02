@@ -49,3 +49,8 @@ write the new alias from then on), and a move lists the `root:repo` pointers to 
 
 **usage 139**: a `--scope` read loads members that unloaded when idle (each with the hint `graph_loaded_on_demand`); a member
 you unloaded on purpose still refuses `scope_graph_not_loaded`: run its `next`.
+
+**usage 238**: many graphs are placed by repository and up to two folder levels: `umx graph list --all` gives each
+row `repo_name` and `group`, and the view's Choose graphs shows that tree. To place a graph by hand set
+`ontology.group` (`"A"` or `"A/B"`) in its graph.json and load it again; `umx check` reports a bad one as
+`group_invalid`.

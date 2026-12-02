@@ -18,6 +18,13 @@ export type GraphSummary = {
   /** Why it cannot be opened, and the command that fixes it; null when it can. */
   reason: string | null;
   fix: string | null;
+  /** The graph's folder, shown when the pointer rests on its row. */
+  path?: string | null;
+  /** Its repository's folder name (`repo_name`) and top folder (`repo`); null outside any repository. */
+  repo?: string | null;
+  repoRoot?: string | null;
+  /** Up to two levels below the repository, outermost first, as umx placed it (`umx docs get graph`, Groups). */
+  group?: string[];
 };
 
 /** A saved scope (`umx scope list`) as the picker offers it (plan 133). Members are resolved through the graph index:
