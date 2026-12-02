@@ -90,14 +90,16 @@ pub struct SystemUiHost {
     opener: Opener,
     /// `/bin/kill`, by absolute path, for signalling a process group (std signals one process only).
     kill: PathBuf,
-    /// This process's effective uid, for the run folder check.
+    /// This process's effective uid, for the run folder check (Unix; Windows folders inherit the profile ACL).
+    #[cfg_attr(windows, allow(dead_code))]
     uid: Option<u32>,
     /// Redirect pages this host wrote, removed when it is dropped (never another process's).
     pages: Mutex<Vec<PathBuf>>,
     /// The servers this host started and has not yet seen end, by id. Dropping the host stops them.
     servers: Mutex<BTreeMap<u64, SystemUiServer>>,
     next: AtomicU64,
-    /// `ps`, by absolute path.
+    /// `ps`, by absolute path (Unix; Windows asks the process itself).
+    #[cfg_attr(windows, allow(dead_code))]
     ps: PathBuf,
     /// umx's owner-only run folder, where a detached child's report socket goes.
     run_dir: Option<PathBuf>,

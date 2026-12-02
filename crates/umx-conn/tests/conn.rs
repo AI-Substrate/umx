@@ -99,7 +99,8 @@ fn a_listener_end_that_wrote_and_closed_is_still_read_to_its_end() {
     let listener = Listener::bind(&path).unwrap();
     let mut c = Stream::connect(&path).unwrap();
     let mut s = listener.accept().unwrap();
-    let reply: Vec<u8> = (0..30_000u32).map(|i| i as u8).collect();
+    // Small enough for any socket buffer (macOS holds about 8 KiB), so the write completes before anyone reads.
+    let reply: Vec<u8> = (0..2_000u32).map(|i| i as u8).collect();
     s.write_all(&reply).unwrap();
     let _ = s.shutdown(Shutdown::Both);
     drop(s);

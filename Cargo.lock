@@ -877,6 +877,7 @@ version = "0.6.3"
 dependencies = [
  "umx-cli",
  "umx-compose",
+ "umx-conn",
  "umx-core",
  "umx-daemon",
  "umx-fakes",
