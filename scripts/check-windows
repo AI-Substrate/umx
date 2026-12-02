@@ -14,21 +14,32 @@ export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-line-tables-only}"
 
+# Every step runs even when one before it failed, so one run shows every failure; the script fails at the end.
+failed=()
 step() {
     echo "::group::check-windows: $*"
-    "$@"
+    local code=0
+    "$@" || code=$?
     echo "::endgroup::"
+    if [ "$code" != 0 ]; then
+        echo "::error::check-windows: exit $code from: $*"
+        failed+=("$*")
+    fi
 }
 
+# First the crates that do not link llama.cpp, so the named-pipe and process tests report even while it does not build.
+step cargo test -p umx-conn -p umx-cli -p umx-adapter-system --locked
 step cargo build --workspace --all-targets --locked
-features="$(cargo run -q -p umx-arch --locked -- gate-features)"
+features="$(cargo run -q -p umx-arch --locked -- gate-features)" || features=
 step cargo clippy --workspace --all-targets --features "$features" --locked -- -D warnings
 step cargo test --workspace --exclude umx-arch --features umx/test-driver --locked
 step cargo test -p umx-compose --features stub --locked --test compose
 step cargo test -p umx-arch --locked -- --nocapture
 step cargo test -p umx --features stub --locked --test walkthrough
-if [ -x scripts/install-ps1-native-test ]; then
-    step cargo build -p umx --locked
-    step scripts/install-ps1-native-test target/debug/umx.exe
+step cargo build -p umx --locked
+step scripts/install-ps1-native-test target/debug/umx.exe
+if [ "${#failed[@]}" -gt 0 ]; then
+    printf 'check-windows: failed: %s\n' "${failed[@]}" >&2
+    exit 1
 fi
 echo "check-windows: passed"
