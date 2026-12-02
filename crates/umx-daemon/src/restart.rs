@@ -35,7 +35,7 @@ pub fn restart(config: &Config, build: &Build) -> Envelope {
     let not_running = || {
         Envelope::fail(
             COMMAND,
-            Issue::new(Code::DaemonNotRunning).with_subject(config.socket.display().to_string()),
+            Issue::new(Code::DaemonNotRunning).with_subject(umx_conn::endpoint(&config.socket)),
         )
     };
     // A busy daemon is running: say busy, never "start it" (review R129-B2).
