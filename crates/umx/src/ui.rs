@@ -742,7 +742,10 @@ pub(crate) fn app_dir(config: &Config) -> Result<PathBuf, Issue> {
             std::os::unix::fs::PermissionsExt::mode(&m.permissions()),
         );
         #[cfg(windows)]
-        let (owner, mode) = (0, 0o755);
+        let (owner, mode) = {
+            let _ = &m;
+            (0, 0o755)
+        };
         if config.uid.is_some_and(|uid| owner != uid) {
             return Err(refused(
                 &dir,

@@ -457,9 +457,9 @@ fn work_dir() -> Result<PathBuf, String> {
         std::process::id(),
         nanos & 0xf_ffff
     ));
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = &mut std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
     builder
         .create(&work)
         .map_err(|e| format!("make {}: {e}", work.display()))?;
