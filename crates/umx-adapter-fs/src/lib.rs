@@ -2987,14 +2987,18 @@ mod tests {
             })
         );
         assert_eq!(files.bytes_read_for_tests(), 0);
-        let made = std::process::Command::new("mkfifo")
-            .arg(folder.join("edges.jsonl"))
-            .status()
-            .unwrap();
-        assert!(made.success());
-        assert!(
-            matches!(files.read(&g, GraphFile::Edges), Err(FilesError::Io(m)) if m.contains("not a regular file"))
-        );
+        // Unix only: Windows has no FIFOs (Git Bash's mkfifo makes a plain file).
+        #[cfg(unix)]
+        {
+            let made = std::process::Command::new("mkfifo")
+                .arg(folder.join("edges.jsonl"))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            assert!(
+                matches!(files.read(&g, GraphFile::Edges), Err(FilesError::Io(m)) if m.contains("not a regular file"))
+            );
+        }
     }
 
     #[cfg(unix)] // makes a symlink, which needs Developer Mode or admin on Windows

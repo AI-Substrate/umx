@@ -347,7 +347,7 @@ fn overlapping_fetches_never_publish_the_other_unverified_temp() {
         HfModelFetcher::build(format!("http://{address}"), vec!["127.0.0.1".into()], false);
     port.models_lock = Some(test_lock);
     let spec = source(Case::Good);
-    let target = PathBuf::from(spec.folder(&w.models)).join(&spec.files[0].path);
+    let target = std::path::PathBuf::from(spec.folder(&w.models)).join(&spec.files[0].path);
     let (a_ready, a_progress) = mpsc::channel();
     let (a_release, a_resume) = mpsc::channel::<()>();
     let (b_ready, b_progress) = mpsc::channel();

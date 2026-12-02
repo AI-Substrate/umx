@@ -676,12 +676,21 @@ impl LlamaEmbedder {
                 "{} was replaced while it was written; refusing to keep it",
                 part.display()
             ))),
-            Ok(got) if got == want => std::fs::rename(&part, path).map_err(|e| {
-                failed(format!(
-                    "cannot move the CPU model file into {}: {e}",
-                    path.display()
-                ))
-            }),
+            Ok(got) if got == want => match std::fs::rename(&part, path) {
+                // Windows refuses to rename over a file another initialiser already put there and has open; that
+                // file is the same pinned F32 copy (the caller verifies it next), so ours goes.
+                #[cfg(windows)]
+                Err(_) if path.is_file() => {
+                    let _ = std::fs::remove_file(&part);
+                    Ok(())
+                }
+                moved => moved.map_err(|e| {
+                    failed(format!(
+                        "cannot move the CPU model file into {}: {e}",
+                        path.display()
+                    ))
+                }),
+            },
             Ok(got) => Err(failed(format!(
                 "the F32 copy of {} has sha256 {got}, not the pinned {want}; refusing to keep it",
                 main.display()

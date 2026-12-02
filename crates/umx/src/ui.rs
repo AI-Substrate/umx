@@ -334,7 +334,7 @@ pub fn ui(config: &Config, build: &Build, run: &UiRun, ready: impl FnOnce(&UiRea
         (Ok(dir), Ok(node)) => (dir, node),
     };
     let umx = std::env::current_exe()
-        .and_then(fs::canonicalize)
+        .and_then(|p| canonical(&p))
         .unwrap_or_else(|_| PathBuf::from("umx"));
     let mut env = vec![
         ("PATH".to_owned(), search_path(&config.search_path)),
@@ -569,7 +569,7 @@ pub fn detach(config: &Config, run: &UiRun) -> Envelope {
         return Envelope::fail(CMD, issue);
     }
     let exe = std::env::current_exe()
-        .and_then(fs::canonicalize)
+        .and_then(|p| canonical(&p))
         .unwrap_or_else(|_| PathBuf::from("umx"));
     start_detached(
         host.as_ref(),
@@ -719,7 +719,7 @@ pub(crate) fn app_dir(config: &Config) -> Result<PathBuf, Issue> {
         .started
         .get("ui.dir")
         .is_none_or(|s| s.source == Source::Default);
-    let dir = fs::canonicalize(&given).map_err(|_| {
+    let dir = canonical(&given).map_err(|_| {
         if built_from {
             // The view pins its protocol, so only this binary's own commit builds a view its daemon accepts (s9 B1).
             Issue::fill(
@@ -774,6 +774,19 @@ pub(crate) fn app_dir(config: &Config) -> Result<PathBuf, Issue> {
     Ok(dir)
 }
 
+/// `fs::canonicalize`, without Windows' verbatim `\\?\` prefix on a drive path, so paths in messages and in the
+/// commands they suggest read as a person writes them (`C:\Users\me\app`).
+fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let path = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(path)
+}
+
 fn executable(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| {
         #[cfg(unix)]
@@ -803,7 +816,7 @@ pub(crate) fn node(config: &Config) -> Result<PathBuf, Issue> {
             .find(|p| executable(p))
             .ok_or_else(|| not_found("ui.node is not set and there is no node on PATH"))?,
     };
-    fs::canonicalize(&found).map_err(|_| not_found("node cannot be resolved"))
+    canonical(&found).map_err(|_| not_found("node cannot be resolved"))
 }
 
 fn search_path(dirs: &[PathBuf]) -> String {
@@ -832,7 +845,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::canonicalize(dir).unwrap()
+        canonical(&dir).unwrap()
     }
 
     fn config(home: &Path) -> Config {

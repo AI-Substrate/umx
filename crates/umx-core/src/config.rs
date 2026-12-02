@@ -1577,7 +1577,7 @@ mod tests {
         assert!(parse_value(spec("daemon.idle_unload"), "0").is_ok());
         assert!(parse_value(spec("daemon.idle_unload"), "721h").is_err());
         assert_eq!(
-            parse_value(spec("roots"), "/a:/b"),
+            parse_value(spec("roots"), &format!("/a{LIST_SEPARATOR}/b")),
             Ok(ConfigValue::List(vec!["/a".into(), "/b".into()]))
         );
         assert!(parse_value(spec("roots"), "relative").is_err());
@@ -1727,7 +1727,11 @@ mod tests {
                 ("daemon.idle_unload", text("2h")),
                 ("roots", ConfigValue::List(vec!["/m".into()])),
             ]),
-            env: [("UMX_ROOTS".to_string(), "/e:relative".to_string())].into(),
+            env: [(
+                "UMX_ROOTS".to_string(),
+                format!("/e{LIST_SEPARATOR}relative"),
+            )]
+            .into(),
             flags: entries(&[("daemon.idle_unload", text("5m"))]),
             defaults: entries(&[("roots", ConfigValue::List(vec!["/home".into()]))]),
             ..Inputs::default()

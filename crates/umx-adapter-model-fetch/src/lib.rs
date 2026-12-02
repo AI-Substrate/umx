@@ -18,7 +18,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A file's (device, inode) and owner. Windows has neither: files inherit the profile's ACL (ruling 7), so every
 /// file reads as one identity owned by user 0, and the symlink checks on the path are what stand.
@@ -454,7 +454,10 @@ impl ModelFetcher for HfModelFetcher {
                 });
             }
         }
-        let folder = PathBuf::from(source.folder(models));
+        // Joined, not source.folder()'s `/` string: a Windows verbatim models path (`\\?\C:\...`) takes no `/`.
+        let folder = Path::new(models)
+            .join(source.repo.replace('/', "--"))
+            .join(&source.commit);
         let first = source.files.first().map_or("", |f| f.path.as_str());
         make_folder(&folder, first)?;
         // Lock, check space, then write, verify and rename each file; the lock drops at the end.

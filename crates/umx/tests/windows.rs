@@ -123,7 +123,7 @@ fn a_graph_is_written_read_checked_and_survives_a_restart() {
     let b = home.add("Second problem");
     home.ok(&["edge", "add", &a, "blocks", &b]);
 
-    let blocks = "MATCH (a)-[:blocks]->(b) RETURN a.title AS a, b.title AS b";
+    let blocks = "MATCH (a)-[:blocks]->(b) RETURN a.title AS from_title, b.title AS to_title";
     let rows = home.ok(&["query", blocks, "--graph", "demo"]);
     let found = |env: &Envelope| {
         let rows = env.data["rows"].as_array().map_or(0, Vec::len);

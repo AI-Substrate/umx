@@ -936,7 +936,7 @@ mod run_key {
     /// (`%USERPROFILE%\.umx`) only. Crash restarts are not offered (launchd's KeepAlive has no Run key equivalent):
     /// the next login, `umx daemon install` or `umx daemon restart` starts it again.
     pub struct RunKey {
-        key: &'static str,
+        key: String,
         home: PathBuf,
         sandbox: bool,
     }
@@ -951,14 +951,24 @@ mod run_key {
 
         /// `home` is the UMX_HOME the service runs: the default one, or a test's own with `sandbox`.
         pub fn new(home: PathBuf, sandbox: bool) -> RunKey {
+            let key = if sandbox {
+                Self::SANDBOX_KEY
+            } else {
+                Self::KEY
+            };
             RunKey {
-                key: if sandbox {
-                    Self::SANDBOX_KEY
-                } else {
-                    Self::KEY
-                },
+                key: key.to_owned(),
                 home,
                 sandbox,
+            }
+        }
+
+        /// A sandbox under its own key (`HKCU\<key>`), so tests run side by side. Starts and stops nothing.
+        pub fn sandbox_at(home: PathBuf, key: String) -> RunKey {
+            RunKey {
+                key,
+                home,
+                sandbox: true,
             }
         }
 
@@ -1154,7 +1164,7 @@ mod run_key {
 
     impl RunKey {
         fn value(&self) -> Result<Option<String>, ServiceError> {
-            match Key::open(self.key)? {
+            match Key::open(&self.key)? {
                 Some(key) => key.get(Self::VALUE),
                 None => Ok(None),
             }
@@ -1216,15 +1226,22 @@ mod run_key {
                     return Err(ServiceError::BadPath(path.clone()));
                 }
             }
+            let installed = self.value()?;
             if !self
                 .home_text()
                 .is_some_and(|h| h.eq_ignore_ascii_case(&spec.home))
             {
-                return Err(ServiceError::Failed(
-                    "on Windows the login service runs only the default UMX_HOME (%USERPROFILE%\\.umx)".into(),
-                ));
+                return Err(match &installed {
+                    // As launchd and systemd: a service for another home is a conflict.
+                    Some(value) => ServiceError::Conflict {
+                        found: self.spec_of(value),
+                    },
+                    None => ServiceError::Failed(
+                        "on Windows the login service runs only the default UMX_HOME (%USERPROFILE%\\.umx)".into(),
+                    ),
+                });
             }
-            if let Some(value) = self.value()?
+            if let Some(value) = installed
                 && self
                     .spec_of(&value)
                     .is_none_or(|f| f.program != spec.program)
@@ -1233,7 +1250,7 @@ mod run_key {
                     found: self.spec_of(&value),
                 });
             }
-            Key::create(self.key)?.set(Self::VALUE, &Self::command(&spec.program))?;
+            Key::create(&self.key)?.set(Self::VALUE, &Self::command(&spec.program))?;
             if self.sandbox {
                 return Ok(());
             }
@@ -1246,7 +1263,7 @@ mod run_key {
             if !self.sandbox {
                 self.stop()?;
             }
-            match Key::open(self.key)? {
+            match Key::open(&self.key)? {
                 Some(key) => key.delete(Self::VALUE),
                 None => Ok(()),
             }
@@ -1270,7 +1287,59 @@ mod run_key {
 #[cfg(all(test, windows))]
 mod run_key_tests {
     use super::RunKey;
-    use umx_core::ports::{ServiceManager, ServiceSpec, ServiceState};
+    use umx_core::ports::{ServiceError, ServiceManager, ServiceSpec, ServiceState};
+
+    /// A RunKey over its own sandbox key and the contract's home, uninstalled when the clause ends.
+    struct Sandboxed(RunKey);
+
+    impl Drop for Sandboxed {
+        fn drop(&mut self) {
+            let _ = self.0.uninstall();
+        }
+    }
+
+    impl ServiceManager for Sandboxed {
+        fn adapter_id(&self) -> &'static str {
+            self.0.adapter_id()
+        }
+        fn status(&self) -> Result<ServiceState, ServiceError> {
+            self.0.status()
+        }
+        fn install(&self, spec: &ServiceSpec) -> Result<(), ServiceError> {
+            self.0.install(spec)
+        }
+        fn uninstall(&self) -> Result<(), ServiceError> {
+            self.0.uninstall()
+        }
+        fn restart(&self) -> Result<(), ServiceError> {
+            self.0.restart()
+        }
+    }
+
+    fn run_key() -> Sandboxed {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let key = format!(
+            r"Software\umx-sandbox\test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
+        let home = umx_contracts::service_manager::spec().home.into();
+        let port = Sandboxed(RunKey::sandbox_at(home, key));
+        let _ = port.uninstall();
+        port
+    }
+
+    umx_contracts::service_manager_contract!(
+        run_key;
+        sm_c1_fresh_is_not_installed(),
+        sm_c2_install_is_read_back_and_loaded(),
+        sm_c3_installing_the_same_spec_again_is_an_upgrade(),
+        sm_c4_another_program_or_home_is_a_conflict_and_changes_nothing(),
+        sm_c5_uninstall_leaves_nothing_and_can_repeat(),
+        sm_c6_an_unsafe_path_is_refused_and_changes_nothing(),
+        sm_c7_restart_needs_an_installed_service(),
+    );
 
     #[test]
     fn a_sandbox_install_round_trips_and_uninstalls() {
