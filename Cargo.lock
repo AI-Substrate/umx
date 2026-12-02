@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "umx"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "umx-cli",
  "umx-compose",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "umx-adapter-azure-openai"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "umx-adapter-fs"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "libc",
  "serde_json",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "umx-adapter-llamacpp"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "llama-cpp-2",
  "serde_json",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "umx-adapter-model-fetch"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "umx-contracts",
  "umx-core",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "umx-adapter-system"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "libc",
  "ulid",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "umx-arch"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "umx-bench"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde_json",
  "sha2",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "umx-cli"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "umx-conn",
  "umx-protocol",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "umx-compose"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "umx-adapter-azure-openai",
  "umx-adapter-fs",
@@ -986,21 +986,21 @@ dependencies = [
 
 [[package]]
 name = "umx-conn"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "umx-contracts"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "umx-core",
 ]
 
 [[package]]
 name = "umx-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "libm",
  "serde",
@@ -1011,14 +1011,14 @@ dependencies = [
 
 [[package]]
 name = "umx-cypher"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "umx-daemon"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde_json",
  "umx-compose",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "umx-fakes"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "umx-contracts",
  "umx-core",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "umx-graph"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "hashbrown",
  "libm",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "umx-protocol"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "umx-query"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "serde_json",
  "umx-core",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "umx-services"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "regex-automata",
  "regex-syntax",

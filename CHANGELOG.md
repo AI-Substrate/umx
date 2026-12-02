@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.4](https://github.com/AI-Substrate/umx/compare/v0.6.3...v0.6.4) (2026-12-02)
+
+
+### Features
+
+* group the graph picker by repository and up to two folder levels ([01a0ae3](https://github.com/AI-Substrate/umx/commit/01a0ae30281bc1bb5dc839e8e2eaa466bd69f886))
+* native Windows build (x64 and Arm64): named-pipe daemon, Run-key service, zip releases, native install.ps1 ([9667ec5](https://github.com/AI-Substrate/umx/commit/9667ec5e32984a6c81cfa9156d711398887c32fc))
+
 ## [0.6.3](https://github.com/AI-Substrate/umx/compare/v0.6.2...v0.6.3) (2026-11-27)
 
 
