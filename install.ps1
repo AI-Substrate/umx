@@ -17,7 +17,8 @@
 # running program), the old file is moved aside and the new one put in its place. It adds the folder to the user PATH
 # (HKCU, once), then gets the daemon running the new build: a daemon service installed for this umx.exe
 # (`umx daemon install`, the HKCU Run key) is reinstalled, which starts it; otherwise the daemon starts in the
-# background with no window, its output appended to daemon.log in UMX_HOME (%USERPROFILE%\.umx). It asks the daemon
+# background with no window, its output appended to daemon-start.log in UMX_HOME (%USERPROFILE%\.umx; daemon.log is
+# the service's, which a later `umx daemon install` opens). It asks the daemon
 # which build it runs, then runs `umx doctor --human`. It never installs the daemon service or the /umx skill itself:
 # doctor prints those lines.
 #
@@ -222,7 +223,8 @@
 
             # The daemon, as install.sh does: a daemon service (`umx daemon install`, the HKCU Run key) for this umx.exe is
             # rewritten and started on the new build; otherwise the daemon starts in the background with no window, its
-            # output appended to daemon.log in UMX_HOME. Then it is asked which build it runs.
+            # output appended to daemon-start.log in UMX_HOME: daemon.log is the service's, and cmd's append holds a file
+            # with no write sharing, so a later `umx daemon install` could not open it. Then it is asked which build it runs.
             $umxHome = if ($env:UMX_HOME) { $env:UMX_HOME } else { Join-Path $env:USERPROFILE '.umx' }
             [void](New-Item -ItemType Directory -Path $umxHome -Force)
             $log = Join-Path $umxHome 'daemon.log'
@@ -238,6 +240,7 @@
                 $how = 'as the daemon service'
             } else {
                 # cmd appends the daemon's output to the log; /s takes the outer quotes off, so both paths stay quoted.
+                $log = Join-Path $umxHome 'daemon-start.log'
                 Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c ""' + $umx + '" daemon start >>"' + $log + '" 2>&1"') -WindowStyle Hidden
             }
             $verb = if ($wasRunning) { 'Restarted' } else { 'Started' }

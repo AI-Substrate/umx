@@ -68,8 +68,8 @@ What `install.ps1` does, in order:
 5. Adds that folder to your user `PATH` once (new terminals find `umx`; the window it ran in does at once), and says
    when another `umx.exe` comes first on it.
 6. Gets the daemon running the new build: reinstalls a daemon service installed for this `umx.exe`, which starts it,
-   or else starts the daemon in the background with no window (its log: `%USERPROFILE%\.umx\daemon.log`). Then it asks
-   the daemon which build it runs.
+   or else starts the daemon in the background with no window (its log: `%USERPROFILE%\.umx\daemon-start.log`;
+   `daemon.log` is the service's). Then it asks the daemon which build it runs.
 7. Runs `umx doctor --human`; run each command it names (After install).
 
 It needs no administrator rights, changes no execution policy, never installs the daemon service or the /umx skill
