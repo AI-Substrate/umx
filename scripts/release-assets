@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Release assets, built to the asset contract (docs/versioning.md, Releases): one archive per target,
 # `umx-<target>.tar.gz`, holding one folder `umx-<target>/` with exactly `umx` (mode 0755), `LICENSE` and
-# `THIRD_PARTY_NOTICES`; and `SHA256SUMS` in sha256sum format. .github/workflows/release.yml runs every command here;
-# scripts/release-assets-test proves them.
+# `THIRD_PARTY_NOTICES`; for a Windows target `umx-<target>.zip`, the same folder with `umx.exe` in place of `umx`;
+# and `SHA256SUMS` in sha256sum format. .github/workflows/release.yml runs every command here;
+# scripts/release-assets-test proves them. Zip archives are written and read with Python's zipfile (python3, or python
+# on Windows).
 #
-#   scripts/release-assets package <target> <umx> <out>     writes <out>/umx-<target>.tar.gz and its .sha256 line
+#   scripts/release-assets name <target>                    prints the target's archive name
+#   scripts/release-assets package <target> <umx> <out>     writes <out>/<archive> and its .sha256 line
 #   scripts/release-assets check <archive> <target>         exit 0 when the archive holds exactly the contract's layout
 #   scripts/release-assets verify <dir> <target>...         each target's archive in <dir> matches its .sha256 and passes check
 #   scripts/release-assets sums <dir> <file>...             prints SHA256SUMS for those files in <dir>, sorted by name
@@ -15,7 +18,7 @@
 # Exit 0 on success; 1 when a check fails, with the reason on stderr; 2 on a usage error.
 set -euo pipefail
 
-TARGETS="aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu"
+TARGETS="aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-pc-windows-msvc"
 
 # Temp folders, and a daemon smoke started, are cleaned up when the script exits, however it exits.
 CLEAN=()
@@ -43,7 +46,7 @@ die() {
 
 usage() {
     echo "release-assets: $*" >&2
-    sed -n '7,14p' "$0" >&2
+    sed -n '10,18p' "$0" >&2
     exit 2
 }
 
@@ -52,6 +55,32 @@ known_target() {
     *" $1 "*) ;;
     *) die "unknown target '$1': the release targets are $TARGETS" ;;
     esac
+}
+
+windows_target() { [[ "$1" == *-windows-msvc ]]; }
+
+# The archive name of a known target.
+archive_name() {
+    if windows_target "$1"; then REPLY="umx-$1.zip"; else REPLY="umx-$1.tar.gz"; fi
+}
+
+name() {
+    [ $# = 1 ] || usage "name takes <target>"
+    known_target "$1"
+    archive_name "$1"
+    echo "$REPLY"
+}
+
+# A Python with zipfile, in REPLY: python3, else python (Windows). A Windows Store stand-in fails the import.
+python_zip() {
+    local p
+    for p in python3 python; do
+        if command -v "$p" >/dev/null && "$p" -c 'import zipfile' 2>/dev/null; then
+            REPLY="$p"
+            return
+        fi
+    done
+    die "zip archives need Python 3 (python3 or python) with zipfile"
 }
 
 # One sha256sum line, `<64 hex>  <name>`, for a file in the current folder.
@@ -71,12 +100,37 @@ package() {
     root="$(cd "$(dirname "$0")/.." && pwd)"
     tempdir
     stage="$REPLY"
+    mkdir -p "$out"
+    if windows_target "$target"; then
+        archive_name "$target"
+        name="$REPLY"
+        python_zip
+        # Fixed times and modes, entries in a fixed order: the same binary always makes the same zip.
+        "$REPLY" - "$out/$name" "umx-$target" "$bin" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES" <<'PY' ||
+import sys, zipfile
+out, folder, exe, lic, notices = sys.argv[1:]
+def entry(name, mode):
+    info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+    info.create_system = 3
+    info.external_attr = mode << 16
+    info.compress_type = zipfile.ZIP_DEFLATED
+    return info
+with zipfile.ZipFile(out, "w") as z:
+    z.writestr(entry(folder + "/", 0o40755), b"")
+    for path, inside, mode in ((exe, "umx.exe", 0o100755), (lic, "LICENSE", 0o100644), (notices, "THIRD_PARTY_NOTICES", 0o100644)):
+        with open(path, "rb") as f:
+            z.writestr(entry(folder + "/" + inside, mode), f.read(), compresslevel=9)
+PY
+            die "could not write $out/$name"
+        (cd "$out" && sha256 "$name") >"$out/$name.sha256"
+        check "$out/$name" "$target"
+        return
+    fi
     mkdir "$stage/umx-$target"
     cp "$bin" "$stage/umx-$target/umx"
     cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES" "$stage/umx-$target/"
     chmod 0755 "$stage/umx-$target" "$stage/umx-$target/umx"
     chmod 0644 "$stage/umx-$target/LICENSE" "$stage/umx-$target/THIRD_PARTY_NOTICES"
-    mkdir -p "$out"
     name="umx-$target.tar.gz"
     # ustar holds no extended attributes or macOS metadata, and owners are numeric 0 on both tars.
     local owner=(--owner=0 --group=0 --numeric-owner)
@@ -94,7 +148,12 @@ check() {
     local archive="$1" target="$2" listed want work
     known_target "$target"
     [ -f "$archive" ] || die "$archive: no such file"
-    [ "$(basename "$archive")" = "umx-$target.tar.gz" ] || die "$archive: an archive for $target is named umx-$target.tar.gz"
+    archive_name "$target"
+    [ "$(basename "$archive")" = "$REPLY" ] || die "$archive: an archive for $target is named $REPLY"
+    if windows_target "$target"; then
+        check_zip "$archive" "$target"
+        return
+    fi
     listed="$(tar -tzf "$archive" | sed 's:/$::' | LC_ALL=C sort)" || die "$archive: not a gzipped tar"
     want="$(printf 'umx-%s%s\n' "$target" "" "$target" /LICENSE "$target" /THIRD_PARTY_NOTICES "$target" /umx |
         LC_ALL=C sort)"
@@ -115,13 +174,49 @@ $want"
     [ -n "$(find "$work/umx-$target/umx" -perm 0755)" ] || die "$archive: umx-$target/umx is not mode 0755"
 }
 
+# A zip holds exactly the folder and its three regular files (no link, no other entry, no path outside the folder),
+# each reading back intact.
+check_zip() {
+    local archive="$1" target="$2" fault
+    python_zip
+    fault="$("$REPLY" - "$archive" "umx-$target" <<'PY'
+import stat, sys, zipfile
+archive, folder = sys.argv[1:]
+try:
+    z = zipfile.ZipFile(archive)
+except (OSError, zipfile.BadZipFile) as e:
+    print(f"not a zip: {e}")
+    sys.exit()
+want = sorted([folder + "/", folder + "/umx.exe", folder + "/LICENSE", folder + "/THIRD_PARTY_NOTICES"])
+names = sorted(i.filename for i in z.infolist())
+if names != want:
+    print("holds\n" + "\n".join(names) + "\nnot exactly\n" + "\n".join(want))
+    sys.exit()
+# A zip written on Windows records no Unix file type (0); one that records a type must record the right one.
+for i in z.infolist():
+    kind = stat.S_IFMT(i.external_attr >> 16)
+    if kind == stat.S_IFLNK:
+        print(f"holds a symbolic link: {i.filename}")
+        sys.exit()
+    if kind not in (0, stat.S_IFDIR if i.filename.endswith("/") else stat.S_IFREG):
+        print(f"{i.filename} is not a {'folder' if i.filename.endswith('/') else 'regular file'}")
+        sys.exit()
+bad = z.testzip()
+if bad:
+    print(f"{bad} does not read back")
+PY
+)" || die "$archive: could not be read"
+    [ -z "$fault" ] || die "$archive: $fault"
+}
+
 verify() {
     [ $# -ge 2 ] || usage "verify takes <dir> <target>..."
     local dir="$1" target name want got
     shift
     for target in "$@"; do
         known_target "$target"
-        name="umx-$target.tar.gz"
+        archive_name "$target"
+        name="$REPLY"
         [ -f "$dir/$name" ] || die "$dir/$name is missing"
         [ -f "$dir/$name.sha256" ] || die "$dir/$name.sha256 is missing"
         want="$(cat "$dir/$name.sha256")"
@@ -156,10 +251,16 @@ smoke() {
     [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "the expected commit '$commit' is not 40 hex characters"
     tempdir
     home="$REPLY"
+    # In Git Bash on Windows, umx.exe is given the home as a Windows path (C:/...) and has it as its profile too.
+    if command -v cygpath >/dev/null; then
+        home="$(cygpath -m "$home")"
+    fi
     run() {
-        env -u XDG_CONFIG_HOME -u UMX_GRAPH -u UMX_OUTPUT HOME="$home" UMX_HOME="$home" UMX_ROOTS="$home" \
-            "$bin" "$@"
+        env -u XDG_CONFIG_HOME -u UMX_GRAPH -u UMX_OUTPUT HOME="$home" USERPROFILE="$home" UMX_HOME="$home" \
+            UMX_ROOTS="$home" "$bin" "$@"
     }
+    # jq.exe on Windows ends its lines with CR LF.
+    jqr() { jq -r "$@" | tr -d '\r'; }
     local out
     out="$(run version)" || die "umx version failed: $out"
     jq -e --arg v "$version" --arg c "$commit" '.data.cli.version == $v and .data.cli.commit == $c' \
@@ -177,7 +278,7 @@ smoke() {
         fi
         sleep 0.5
     done
-    echo "daemon: running, pid $(jq -r .data.pid <<<"$out")"
+    echo "daemon: running, pid $(jqr .data.pid <<<"$out")"
     out="$(run version)" || die "umx version with the daemon up failed: $out"
     jq -e --arg c "$commit" '.data.daemon.commit == $c' <<<"$out" >/dev/null ||
         die "the daemon reports $(jq -c .data.daemon <<<"$out"), want commit $commit"
@@ -185,7 +286,7 @@ smoke() {
     out="$(run graph new "$home/g" --alias smoke)" || die "umx graph new failed: $out"
     out="$(run node add --type problem --title "release smoke")" || die "umx node add failed: $out"
     local id
-    id="$(jq -r .data.node.id <<<"$out")"
+    id="$(jqr .data.node.id <<<"$out")"
     out="$(run node get "$id")" || die "umx node get $id failed: $out"
     jq -e '.data.node.title == "release smoke"' <<<"$out" >/dev/null || die "umx node get $id read back: $out"
     echo "graph: wrote and read node $id"
@@ -212,6 +313,6 @@ smoke() {
 command="$1"
 shift
 case "$command" in
-package | check | verify | sums | smoke) "$command" "$@" ;;
+name | package | check | verify | sums | smoke) "$command" "$@" ;;
 *) usage "unknown command '$command'" ;;
 esac

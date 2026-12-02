@@ -6,3 +6,4 @@ publish = false
 
 [dependencies]
 umx-protocol = { path = "../umx-protocol" }
+umx-conn = { path = "../umx-conn" }

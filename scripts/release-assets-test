@@ -3,7 +3,9 @@
 # package makes exactly the contract's archive and sha256 line for every target; check refuses each planted layout
 # fault (a missing, extra, linked or misnamed entry, a umx not mode 0755, a wrong archive name); verify refuses an
 # archive that no longer matches its build's sha256; sums writes sorted sha256sum lines that `-c` accepts and refuses
-# a name it must not list. RELEASE_ASSETS runs another copy of the script.
+# a name it must not list. A Windows target's zip gets the same checks: exactly the folder with umx.exe, LICENSE and
+# THIRD_PARTY_NOTICES, nothing else, no link, and the same bytes for the same binary. RELEASE_ASSETS runs another copy
+# of the script.
 set -euo pipefail
 
 script="${RELEASE_ASSETS:-$(cd "$(dirname "$0")" && pwd)/release-assets}"
@@ -45,6 +47,40 @@ for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linu
     listed=$(tar -tzf "$work/dist/umx-$target.tar.gz" | LC_ALL=C sort | tr '\n' ' ')
     if [ "$listed" != "umx-$target/ umx-$target/LICENSE umx-$target/THIRD_PARTY_NOTICES umx-$target/umx " ]; then
         echo "FAIL: $target archive lists: $listed" >&2
+        fail=1
+    fi
+done
+py=$(command -v python3 || command -v python)
+zipnames() { "$py" -c 'import sys, zipfile; print(" ".join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))' "$1"; }
+for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc; do
+    expect 0 "package $target" "$script" package "$target" "$work/umx" "$work/dist"
+    line=$(cat "$work/dist/umx-$target.zip.sha256")
+    if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ umx-$target\.zip$ ]]; then
+        echo "FAIL: $target sha256 line: $line" >&2
+        fail=1
+    fi
+    listed=$(zipnames "$work/dist/umx-$target.zip")
+    if [ "$listed" != "umx-$target/ umx-$target/LICENSE umx-$target/THIRD_PARTY_NOTICES umx-$target/umx.exe" ]; then
+        echo "FAIL: $target zip lists: $listed" >&2
+        fail=1
+    fi
+done
+expect 0 "package the same binary again" "$script" package x86_64-pc-windows-msvc "$work/umx" "$work/again"
+if ! cmp -s "$work/dist/umx-x86_64-pc-windows-msvc.zip" "$work/again/umx-x86_64-pc-windows-msvc.zip"; then
+    echo "FAIL: the same binary made a different zip" >&2
+    fail=1
+fi
+"$py" -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("umx-aarch64-pc-windows-msvc/umx.exe"))' \
+    "$work/dist/umx-aarch64-pc-windows-msvc.zip" >"$work/unzipped"
+if ! cmp -s "$work/umx" "$work/unzipped"; then
+    echo "FAIL: the zipped umx.exe is not the binary given" >&2
+    fail=1
+fi
+for target in aarch64-apple-darwin x86_64-pc-windows-msvc; do
+    archive=umx-$target.tar.gz
+    [[ "$target" == *windows* ]] && archive=umx-$target.zip
+    if [ "$("$script" name "$target")" != "$archive" ]; then
+        echo "FAIL: name $target is not $archive" >&2
         fail=1
     fi
 done
@@ -93,6 +129,45 @@ EXPECT_SAYS="not mode 0755" expect 1 "check refuses a group-writable umx" \
     "$script" check "$(plain wide 'chmod 0775 umx')" "$t"
 EXPECT_SAYS="not a regular file" expect 1 "check refuses a folder where a file belongs" \
     "$script" check "$(plain folder 'rm LICENSE && mkdir LICENSE')" "$t"
+# A hand-made zip for x86_64-pc-windows-msvc: `zipped <name> <entry>...`, each entry `<name>` (a file) or
+# `<name>@link` (a symbolic link), all inside umx-<target>/ unless the name starts with /.
+w=x86_64-pc-windows-msvc
+zipped() {
+    local name="$1"
+    shift
+    mkdir -p "$work/$name"
+    "$py" - "$work/$name/umx-$w.zip" "umx-$w" "$@" <<'PY'
+import sys, zipfile
+out, folder, *entries = sys.argv[1:]
+with zipfile.ZipFile(out, "w") as z:
+    z.writestr(zipfile.ZipInfo(folder + "/"), b"")
+    for e in entries:
+        link = e.endswith("@link")
+        e = e.removesuffix("@link")
+        info = zipfile.ZipInfo(e[1:] if e.startswith("/") else folder + "/" + e)
+        info.create_system = 3
+        info.external_attr = (0o120777 if link else 0o100644) << 16
+        z.writestr(info, b"LICENSE" if link else b"x\n")
+PY
+    echo "$work/$name/umx-$w.zip"
+}
+expect 0 "check passes a hand-made zip in the contract's layout" \
+    "$script" check "$(zipped zgood umx.exe LICENSE THIRD_PARTY_NOTICES)" "$w"
+EXPECT_SAYS="not exactly" expect 1 "check refuses a zip with an extra file" \
+    "$script" check "$(zipped zextra umx.exe LICENSE THIRD_PARTY_NOTICES README)" "$w"
+EXPECT_SAYS="not exactly" expect 1 "check refuses a zip with a missing file" \
+    "$script" check "$(zipped zmissing umx.exe LICENSE)" "$w"
+EXPECT_SAYS="not exactly" expect 1 "check refuses a zip with umx in place of umx.exe" \
+    "$script" check "$(zipped zunix umx LICENSE THIRD_PARTY_NOTICES)" "$w"
+EXPECT_SAYS="not exactly" expect 1 "check refuses a zip entry outside the folder" \
+    "$script" check "$(zipped zoutside umx.exe LICENSE THIRD_PARTY_NOTICES /umx.exe)" "$w"
+EXPECT_SAYS="symbolic link" expect 1 "check refuses a zip holding a symbolic link" \
+    "$script" check "$(zipped zlink umx.exe@link LICENSE THIRD_PARTY_NOTICES)" "$w"
+printf 'not a zip' >"$work/zgood/umx-$w.zip"
+EXPECT_SAYS="not a zip" expect 1 "check refuses a file that is not a zip" "$script" check "$work/zgood/umx-$w.zip" "$w"
+EXPECT_SAYS="named umx-$w.zip" expect 1 "check refuses a tar.gz for a Windows target" \
+    "$script" check "$work/dist/umx-$t.tar.gz" "$w"
+
 cp "$work/dist/umx-$t.tar.gz" "$work/umx-aarch64-apple-darwin.tar.gz"
 EXPECT_SAYS="named umx-aarch64-apple-darwin.tar.gz" expect 1 "check refuses another target's archive" \
     "$script" check "$work/dist/umx-$t.tar.gz" aarch64-apple-darwin
@@ -100,7 +175,11 @@ EXPECT_SAYS="not exactly" expect 1 "check refuses an archive renamed to another 
     "$script" check "$work/umx-aarch64-apple-darwin.tar.gz" aarch64-apple-darwin
 
 EXPECT_SAYS='' expect 0 "verify passes every target's archive" \
-    "$script" verify "$work/dist" aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+    "$script" verify "$work/dist" aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
+    x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+printf 'x' >>"$work/again/umx-$w.zip"
+EXPECT_SAYS="but its build recorded" expect 1 "verify refuses a zip changed after its build" \
+    "$script" verify "$work/again" "$w"
 cp -R "$work/dist" "$work/tampered"
 printf 'x' >>"$work/tampered/umx-$t.tar.gz"
 EXPECT_SAYS="but its build recorded" expect 1 "verify refuses an archive changed after its build" \
@@ -112,9 +191,10 @@ EXPECT_SAYS="is missing" expect 1 "verify refuses a missing leg" \
 printf '#!/bin/sh\n' >"$work/dist/install.sh"
 printf 'param([string]$Version)\n' >"$work/dist/install.ps1"
 sums_out=$("$script" sums "$work/dist" install.ps1 install.sh umx-x86_64-unknown-linux-gnu.tar.gz \
-    umx-aarch64-unknown-linux-gnu.tar.gz umx-aarch64-apple-darwin.tar.gz)
+    umx-aarch64-unknown-linux-gnu.tar.gz umx-aarch64-apple-darwin.tar.gz umx-x86_64-pc-windows-msvc.zip \
+    umx-aarch64-pc-windows-msvc.zip)
 names=$(cut -c67- <<<"$sums_out" | tr '\n' ' ')
-if [ "$names" != "install.ps1 install.sh umx-aarch64-apple-darwin.tar.gz umx-aarch64-unknown-linux-gnu.tar.gz umx-x86_64-unknown-linux-gnu.tar.gz " ]; then
+if [ "$names" != "install.ps1 install.sh umx-aarch64-apple-darwin.tar.gz umx-aarch64-pc-windows-msvc.zip umx-aarch64-unknown-linux-gnu.tar.gz umx-x86_64-pc-windows-msvc.zip umx-x86_64-unknown-linux-gnu.tar.gz " ]; then
     echo "FAIL: SHA256SUMS names not sorted: $names" >&2
     fail=1
 else

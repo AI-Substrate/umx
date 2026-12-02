@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016 # the PowerShell commands are literal text
+# Proves install.ps1's native install on Windows, in Git Bash, with a real umx.exe and no network: a release folder
+# made from <umx.exe> by scripts/release-assets (zip and SHA256SUMS), read through UMX_INSTALL_TEST_RELEASES. Every
+# run has its own LOCALAPPDATA, USERPROFILE and UMX_HOME under a temporary folder, so the daemon it starts is a private
+# one; the user PATH it edits (HKCU\Environment) is put back at exit. Cases, under Windows PowerShell 5.1 and, when
+# installed, PowerShell 7: a fresh pinned install (umx.exe in place, on the user PATH, the daemon running the new
+# build), an upgrade over that running daemon, `irm ... | iex` of the latest, and refusals that change nothing (a
+# tampered zip, a zip with an extra file, no SHA256SUMS line, a test URL that is not file:///).
+#
+#   scripts/install-ps1-native-test <umx.exe>
+set -euo pipefail
+
+[ $# = 1 ] || { echo "usage: scripts/install-ps1-native-test <umx.exe>" >&2; exit 2; }
+case "$(uname -s)" in
+MINGW* | MSYS* | CYGWIN*) ;;
+*) echo "install-ps1-native-test: needs Windows (Git Bash); skipped" && exit 0 ;;
+esac
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+work=$(mktemp -d "${TMPDIR:-/tmp}/install-ps1-native.XXXXXX")
+fails=0
+
+ps() { powershell.exe -NoProfile -NonInteractive -Command "$1" | tr -d '\r'; }
+machine=$(ps '(Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment").PROCESSOR_ARCHITECTURE')
+case "$machine" in
+AMD64) target=x86_64-pc-windows-msvc ;;
+ARM64) target=aarch64-pc-windows-msvc ;;
+*) echo "install-ps1-native-test: no release target for $machine" >&2; exit 1 ;;
+esac
+
+# The user PATH as stored, put back at exit, and every daemon a case started, stopped.
+saved_path=$(ps '[string](Get-Item HKCU:\Environment).GetValue("Path", "", "DoNotExpandEnvironmentNames")')
+cleanup() {
+    local h
+    for h in "$work"/case-*; do
+        [ -x "$h/local/Programs/umx/umx.exe" ] || continue
+        UMX_HOME="$(cygpath -w "$h/home")" "$h/local/Programs/umx/umx.exe" daemon stop >/dev/null 2>&1 || true
+    done
+    UMX_SAVED_PATH="$saved_path" powershell.exe -NoProfile -NonInteractive -Command \
+        'Set-ItemProperty -LiteralPath HKCU:\Environment -Name Path -Value $env:UMX_SAVED_PATH -Type ExpandString' || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+# release <name> [fault]: a release folder for version 9.9.9 (download/v9.9.9 and latest/download), made from the
+# binary; fault tampered (a byte added after SHA256SUMS), extra (a fourth file in the zip) or nosum (no zip line).
+release() {
+    local dir="$work/rel-$1" fault="${2-}" d
+    d="$dir/download/v9.9.9"
+    mkdir -p "$d" "$dir/latest"
+    "$repo/scripts/release-assets" package "$target" "$bin" "$d" >/dev/null
+    local zip="umx-$target.zip"
+    if [ "$fault" = extra ]; then
+        python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1], "a").writestr(sys.argv[2], b"x")' "$d/$zip" "umx-$target/README"
+    fi
+    (cd "$d" && sha256sum "$zip") >"$d/SHA256SUMS"
+    if [ "$fault" = tampered ]; then printf 'x' >>"$d/$zip"; fi
+    if [ "$fault" = nosum ]; then printf '%064d  install.ps1\n' 0 >"$d/SHA256SUMS"; fi
+    cp -R "$d" "$dir/latest/download"
+    echo "file:///$(cygpath -m "$dir")"
+}
+
+# run <case> <releases> <shell> <mode> [args]: install.ps1 run as docs/install.md gives it (mode scriptblock or iex),
+# in that case's private folders (kept across runs of one case name, for an upgrade); sets rc and out.
+run() {
+    local name="$1" rel="$2" shell="$3" mode="$4" h
+    shift 4
+    h="$work/case-$name"
+    mkdir -p "$h/local" "$h/profile" "$h/home"
+    local script cmd
+    script=$(cygpath -w "$repo/install.ps1")
+    if [ "$mode" = iex ]; then
+        cmd="Get-Content -Raw '$script' | Invoke-Expression; \"after iex: LASTEXITCODE \$LASTEXITCODE\""
+    else
+        cmd="& ([scriptblock]::Create((Get-Content -Raw '$script'))) $*; \"after scriptblock: LASTEXITCODE \$LASTEXITCODE\""
+    fi
+    rc=0
+    out=$(env -u UMX_VERSION LOCALAPPDATA="$(cygpath -w "$h/local")" USERPROFILE="$(cygpath -w "$h/profile")" \
+        UMX_HOME="$(cygpath -w "$h/home")" UMX_INSTALL_TEST_RELEASES="$rel" \
+        "$shell" -NoProfile -NonInteractive -Command "$cmd" 2>&1 | tr -d '\r') || rc=$?
+    installed="$h/local/Programs/umx/umx.exe"
+    umx_home="$(cygpath -w "$h/home")"
+}
+
+fail() {
+    echo "FAIL $1: $2" >&2
+    echo "--- output (rc $rc)" >&2
+    printf '%s\n' "$out" >&2
+    fails=$((fails + 1))
+}
+ok() { echo "ok   $1"; }
+has() { [[ "$out" == *"$1"* ]]; }
+on_user_path() {
+    ps '[string](Get-Item HKCU:\Environment).GetValue("Path", "", "DoNotExpandEnvironmentNames")' |
+        tr ';' '\n' | grep -qixF "$(cygpath -w "$(dirname "$installed")")"
+}
+daemon_runs_installed() {
+    local v
+    v=$(UMX_HOME="$umx_home" "$installed" version --json 2>/dev/null | tr -d '\r') || return 1
+    [ "$(jq -r .data.cli.commit <<<"$v" | tr -d '\r')" = "$(jq -r .data.daemon.commit <<<"$v" | tr -d '\r')" ]
+}
+
+good=$(release good)
+shells=(powershell.exe)
+if command -v pwsh >/dev/null; then shells+=(pwsh); fi
+for shell in "${shells[@]}"; do
+    s=${shell%.exe}
+    run "fresh-$s" "$good" "$shell" scriptblock -Version 9.9.9
+    if [ "$rc" = 0 ] && has "after scriptblock: LASTEXITCODE 0" && [ -f "$installed" ] &&
+        [ -f "$(dirname "$installed")/LICENSE" ] && on_user_path && daemon_runs_installed &&
+        has "it runs the umx just installed"; then
+        ok "$s: fresh -Version 9.9.9: umx.exe installed, on the user PATH, the daemon runs it"
+    else fail "fresh-$s" "want umx.exe installed, on PATH and run by the daemon"; fi
+
+    run "fresh-$s" "$good" "$shell" scriptblock -Version 9.9.9
+    if [ "$rc" = 0 ] && has "Restarted the umx daemon" && daemon_runs_installed &&
+        [ -z "$(find "$(dirname "$installed")" -name 'umx.exe.old-*')" ]; then
+        ok "$s: upgrade over the running daemon: stopped with the old umx.exe, restarted on the new one, nothing left aside"
+    else fail "upgrade-$s" "want the daemon restarted on the new umx.exe and no umx.exe.old-* left"; fi
+    UMX_HOME="$umx_home" "$installed" daemon stop >/dev/null 2>&1 || true
+
+    run "iex-$s" "$good" "$shell" iex
+    if [ "$rc" = 0 ] && has "after iex: LASTEXITCODE 0" && has "downloading the latest umx" && daemon_runs_installed; then
+        ok "$s: irm | iex, latest: installs and leaves the session running with LASTEXITCODE 0"
+    else fail "iex-$s" "want an install from latest/download and the line after iex"; fi
+    UMX_HOME="$umx_home" "$installed" daemon stop >/dev/null 2>&1 || true
+done
+
+for fault in tampered extra nosum; do
+    rel=$(release "$fault" "$fault")
+    run "$fault" "$rel" powershell.exe scriptblock -Version 9.9.9
+    case "$fault" in
+    tampered) says="does not match its sha256 in SHA256SUMS" ;;
+    extra) says="holds something other than" ;;
+    nosum) says="SHA256SUMS has no single valid line" ;;
+    esac
+    if [ "$rc" != 0 ] && has "$says" && has "nothing changed" && [ ! -e "$installed" ] && ! has "after scriptblock"; then
+        ok "a $fault release is refused with nothing installed"
+    else fail "$fault" "want '$says', a failed run and nothing installed"; fi
+done
+
+run https-url "https://example.com/umx/releases" powershell.exe scriptblock -Version 9.9.9
+if [ "$rc" != 0 ] && has "UMX_INSTALL_TEST_RELEASES takes only a file:/// URL" && [ ! -e "$installed" ]; then
+    ok "UMX_INSTALL_TEST_RELEASES other than file:/// is refused"
+else fail "https-url" "want the file:/// refusal"; fi
+
+if [ "$fails" -gt 0 ]; then
+    echo "install-ps1-native-test: $fails failed" >&2
+    exit 1
+fi
+echo "install-ps1-native-test: all passed"
