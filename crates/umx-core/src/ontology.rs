@@ -173,6 +173,10 @@ pub struct Ontology {
     /// How the graph is used (naming, what goes in a note, when to add an edge), `umx graph set --conventions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conventions: Option<String>,
+    /// Where the graph sits below its repository in a list of graphs, `"A"` or `"A/B"`
+    /// ([`crate::grouping::parse_group`]), written by hand; absent, its folders decide (`umx docs get graph`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// One line per status, by name. A name not in `statuses` may have one (soft vocabulary).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub status_descriptions: BTreeMap<String, String>,
@@ -447,6 +451,7 @@ impl Ontology {
             relation_endpoints: BTreeMap::new(),
             purpose: None,
             conventions: None,
+            group: None,
             status_descriptions: BTreeMap::new(),
             relation_descriptions: BTreeMap::new(),
             tags: Vec::new(),
@@ -735,6 +740,7 @@ impl Ontology {
             relation_endpoints: self.relation_endpoints.clone(),
             purpose: self.purpose.clone(),
             conventions: self.conventions.clone(),
+            group: self.group.clone(),
             status_descriptions,
             relation_descriptions: self.relation_descriptions.clone(),
             tags: self.tags.clone(),

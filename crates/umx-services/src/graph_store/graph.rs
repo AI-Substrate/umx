@@ -1042,6 +1042,20 @@ impl GraphStore {
                 lines: Vec::new(),
             })
             .collect();
+        // A hand-written `ontology.group` that is not "A" or "A/B": lists place the graph by its folders instead.
+        if meta
+            .ontology
+            .group
+            .as_deref()
+            .is_some_and(|g| umx_core::grouping::parse_group(g).is_none())
+        {
+            rows.push(CheckRow {
+                kind: "group_invalid",
+                file: GraphFile::Graph.into(),
+                subject: "ontology.group".to_string(),
+                lines: Vec::new(),
+            });
+        }
         let (graph, nodes, edges, own_ends) = load_files(
             read,
             TextFields::default(),

@@ -39,8 +39,8 @@ export function notOpenable(row: { alias: string; state: string; folder: string;
   return { reason: "umx lists it in a state this view does not know.", fix: "umx graph list --all" };
 }
 
-/** `umx graph list --all`: the loaded graphs, then every graph this machine remembers (req-116). Paths stay on the
- * server, except inside the command that reloads a graph. */
+/** `umx graph list --all`: the loaded graphs, then every graph this machine remembers (req-116), each with its folder
+ * (the picker's hover title), its repository and the levels umx placed it at. */
 export async function listGraphs(read: Reader): Promise<GraphSummary[]> {
   const env = await read<Rows<Record<string, unknown>>>("graph list");
   const reloads: (string | null)[] = [];
@@ -65,6 +65,10 @@ export async function listGraphs(read: Reader): Promise<GraphSummary[]> {
       openable: why === null,
       reason: why?.reason ?? null,
       fix: why?.fix ?? null,
+      path: str(row.path),
+      repo: str(row.repo_name),
+      repoRoot: str(row.repo),
+      group: Array.isArray(row.group) ? row.group.filter((l): l is string => typeof l === "string").slice(0, 2) : [],
     };
     reloads.push(g.reload);
     return summary;

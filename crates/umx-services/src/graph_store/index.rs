@@ -6,14 +6,16 @@
 //! Security (plan 098): a row's folder is checked against the roots, on its canonical path, before anything reads
 //! it; one outside them is never listed, read or walked. The policy shown for a graph that is not loaded is the
 //! stricter of the row's hint, this machine's policy record and graph.json as it is now (read capped, strictly
-//! parsed); one that cannot be read counts as secured. Only an open graph shows its counts, model, last load and
-//! repo.
+//! parsed); one that cannot be read counts as secured. Only an open graph shows its counts, model, last load and own
+//! group (`ontology.group`). Every row inside the roots shows its repo, a folder above the path it already shows, and
+//! each row's place in a list of graphs ([`umx_core::grouping`]) is worked out over all the rows at once.
 
 use super::{Ctx, Done, GraphInfo, GraphStore, Outcome};
 use crate::problems;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use umx_core::codec::{self, GraphFile};
+use umx_core::grouping::{self, Grouping, Placing};
 use umx_core::ports::{FilesError, GraphDir};
 use umx_core::registry::{Registry, Row};
 use umx_core::{Command, Id, Policy, Problem, ValidName};
@@ -56,6 +58,10 @@ pub struct IndexRow {
     pub model: Option<String>,
     /// The folder holding `.git` above the graph's folder, within the roots.
     pub repo: Option<String>,
+    /// That folder's name.
+    pub repo_name: Option<String>,
+    /// Up to two levels below the repository ([`umx_core::grouping`]).
+    pub group: Vec<String>,
     /// `umx graph load <folder> --as <alias>`.
     pub reload: Command,
     /// A loaded graph: everything `graph list` shows.
@@ -86,7 +92,51 @@ fn reload_command(dir: &GraphDir, alias: &str) -> Command {
     }
 }
 
+/// Each row's repo name and levels, worked out over all the rows: the folders a repository's graphs share depend on
+/// every one of them.
+fn group_rows(rows: &mut [IndexRow], own_groups: &[Option<String>]) {
+    let placing: Vec<Placing<'_>> = rows
+        .iter()
+        .zip(own_groups)
+        .map(|(r, own)| Placing {
+            repo: r.repo.as_deref(),
+            path: &r.path,
+            group: own.as_deref(),
+        })
+        .collect();
+    let placed = grouping::place(&placing);
+    for (row, g) in rows.iter_mut().zip(placed) {
+        row.repo_name = g.repo_name;
+        row.group = g.group;
+    }
+}
+
 impl GraphStore {
+    /// The loaded graphs' places in a list of graphs, in [`Self::graph_list`]'s order, worked out over the loaded
+    /// graphs. `repo` finds a folder's repository (the config files port).
+    pub fn graph_groups(&self, repo: &dyn Fn(&GraphDir) -> Option<GraphDir>) -> Vec<Grouping> {
+        let found: Vec<(Option<String>, &str, Option<&str>)> = self
+            .graphs
+            .values()
+            .map(|l| {
+                (
+                    repo(&l.dir).map(|r| r.as_str().to_string()),
+                    l.dir.as_str(),
+                    l.meta.ontology.group.as_deref(),
+                )
+            })
+            .collect();
+        let placing: Vec<Placing<'_>> = found
+            .iter()
+            .map(|(repo, path, group)| Placing {
+                repo: repo.as_deref(),
+                path,
+                group: *group,
+            })
+            .collect();
+        grouping::place(&placing)
+    }
+
     /// `graph list --all`: every loaded graph, then every graph this machine's index knows that is not loaded, in
     /// alias order. `repo` finds a folder's repository (the config files port). A registry that cannot be used lists
     /// the loaded graphs and says why.
@@ -97,6 +147,7 @@ impl GraphStore {
             Registry::default()
         });
         let mut rows = Vec::new();
+        let mut own_groups = Vec::new();
         for info in self.graph_list() {
             let l = &self.graphs[info.alias.as_str()];
             let remembered = registry.rows.iter().find(|r| r.folder == l.dir.as_str());
@@ -116,20 +167,27 @@ impl GraphStore {
                     .and_then(|e| e.key.as_ref())
                     .map(ToString::to_string),
                 repo: repo(&l.dir).map(|r| r.as_str().to_string()),
+                repo_name: None,
+                group: Vec::new(),
                 reload: reload_command(&l.dir, &info.alias),
                 loaded: Some(info),
             });
+            own_groups.push(l.meta.ontology.group.clone());
         }
         // Read once: a record that cannot be used counts every graph as secured.
         let record = self.read_state().ok().map(|(state, _)| state);
-        let mut others: Vec<IndexRow> = registry
+        let mut others: Vec<(IndexRow, Option<String>)> = registry
             .rows
             .iter()
             .filter(|r| !self.graphs.values().any(|l| l.dir.as_str() == r.folder))
             .map(|r| self.index_row(r, record.as_ref(), repo))
             .collect();
-        others.sort_by(|a, b| (&a.alias, &a.path).cmp(&(&b.alias, &b.path)));
-        rows.extend(others);
+        others.sort_by(|(a, _), (b, _)| (&a.alias, &a.path).cmp(&(&b.alias, &b.path)));
+        for (row, own) in others {
+            rows.push(row);
+            own_groups.push(own);
+        }
+        group_rows(&mut rows, &own_groups);
         Done {
             value: rows,
             notes: warnings,
@@ -157,19 +215,19 @@ impl GraphStore {
         row: &Row,
         record: Option<&umx_core::local_state::PolicyState>,
         repo: &dyn Fn(&GraphDir) -> Option<GraphDir>,
-    ) -> IndexRow {
+    ) -> (IndexRow, Option<String>) {
         let (folder, dir) = self.folder_state(&row.folder);
-        let file = match (folder, &dir) {
+        let meta = match (folder, &dir) {
             (FolderState::Present, Some(d)) => self
                 .ports
                 .files
                 .read(d, GraphFile::Graph)
                 .ok()
                 .flatten()
-                .and_then(|bytes| codec::decode_graph(&bytes).ok())
-                .map(|meta| meta.file_policy()),
+                .and_then(|bytes| codec::decode_graph(&bytes).ok()),
             _ => None,
         };
+        let file = meta.as_ref().map(|meta| meta.file_policy());
         let recorded = match record {
             Some(state) => state.recorded(row.id, &row.folder).unwrap_or(Policy::OPEN),
             None => Policy::SECURED,
@@ -192,7 +250,8 @@ impl GraphStore {
             "unloaded"
         };
         let shown = GraphDir::parse(&row.folder).ok();
-        IndexRow {
+        let own_group = meta.and_then(|m| m.ontology.group).filter(|_| open);
+        let row = IndexRow {
             alias: row.alias.clone(),
             id: row.id,
             path: row.folder.clone(),
@@ -203,16 +262,16 @@ impl GraphStore {
             nodes: row.nodes.filter(|_| open),
             edges: row.edges.filter(|_| open),
             model: row.model.clone().filter(|_| open),
-            repo: dir
-                .filter(|_| open)
-                .and_then(|d| repo(&d))
-                .map(|r| r.as_str().to_string()),
+            repo: dir.and_then(|d| repo(&d)).map(|r| r.as_str().to_string()),
+            repo_name: None,
+            group: Vec::new(),
             reload: match &shown {
                 Some(d) => reload_command(d, &row.alias),
                 None => Command::new("graph list").word("--all"),
             },
             loaded: None,
-        }
+        };
+        (row, own_group)
     }
 
     /// `graph forget <alias>` (req-116): removes the alias's rows from this machine's index, so it is not listed and

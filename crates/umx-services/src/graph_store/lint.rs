@@ -89,7 +89,8 @@ pub struct RangePair {
 
 /// One finding. `id` is a node's (or an edge's, for an edge place); None for graph.json. `place` names where, as
 /// the read flags do, list positions and custom fields counted from 1 (F217): `field:title`, `field 2` for the second
-/// custom field, `key:1`, `evidence:2`, `edge:<id>/evidence:1`, `edge:<id>/field 1`, `graph:title`, `graph:purpose`.
+/// custom field, `key:1`, `evidence:2`, `edge:<id>/evidence:1`, `edge:<id>/field 1`, `graph:title`, `graph:purpose`,
+/// `graph:group`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LintRow {
     pub graph: String,
@@ -450,6 +451,7 @@ fn term_hits(g: &Graph, meta: &GraphMeta, terms: &[String]) -> Vec<Finding> {
             o.purpose.iter().cloned().collect::<Vec<_>>(),
         ),
         ("graph:conventions", o.conventions.iter().cloned().collect()),
+        ("graph:group", o.group.iter().cloned().collect()),
         ("graph:descriptions", descriptions),
     ] {
         if holds(&texts, terms) {

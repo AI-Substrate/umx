@@ -3,14 +3,14 @@
 // toggle and opening come in through GraphPickerProps, whose state is components/use-graph-set and whose rules are
 // lib/graph-set. The sidebar shows what is open; the whole index is chosen in a dialog (G), as a draft that opens only
 // when the person says so, so checking a dozen graphs reads them once.
-import { Check, Layers, Lock, Search, X } from "lucide-react";
+import { Check, ChevronRight, Layers, Lock, Search, X } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { type Theme } from "@/lib/graph/colors";
 import { graphColor } from "@/lib/graph/graph-colors";
-import { draftToggled, groupOf, type LeftOut, matchGraphs, type PickGroup, scopeGraphs, selectMatching } from "@/lib/graph-set";
+import { type Branch, branchOpen, draftToggled, flipBranch, graphTree, type LeftOut, matchGraphs, scopeGraphs, selectMatching } from "@/lib/graph-set";
 import { MAX_OPEN } from "@/lib/graph/keys";
 import type { GraphSummary, ScopeSummary } from "@/lib/types";
 import { cn, number } from "@/lib/utils";
@@ -135,12 +135,6 @@ function OpenList({ open, onOpen, held, loading = [], theme }: Pick<GraphPickerP
   );
 }
 
-const GROUPS: [PickGroup, string, string][] = [
-  ["loaded", "Loaded", "Open now"],
-  ["idle", "Not loaded", "Opening one loads it"],
-  ["blocked", "Can’t open", "Each says why and what fixes it"],
-];
-
 /** The whole index in a dialog: search, check and uncheck into a draft, then open it (or clear the canvas). */
 function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: () => void }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -149,6 +143,8 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<string[]>(() => [...p.open]);
   const [note, setNote] = useState<string | null>(null);
+  // Branches the person opened or closed, against the default (lib/graph-set branchOpen).
+  const [flipped, setFlipped] = useState<ReadonlySet<string>>(() => new Set());
 
   useEffect(() => {
     const d = ref.current;
@@ -157,7 +153,9 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
   }, []);
 
   const matching = useMemo(() => matchGraphs(p.graphs, query), [p.graphs, query]);
-  const groups = GROUPS.map(([key, title, sub]) => ({ key, title, sub, rows: matching.filter((g) => groupOf(g) === key) })).filter((g) => g.rows.length > 0);
+  const tree = useMemo(() => graphTree(matching), [matching]);
+  const isOpen = (b: Branch<GraphSummary>) => branchOpen(b, { query, canvas: p.open, flipped });
+  const flip = (key: string) => setFlipped((f) => flipBranch(f, key, query));
   const openable = matching.filter((g) => g.openable);
   const changed = draft.join(",") !== p.open.join(",");
   const full = draft.length >= MAX_OPEN;
@@ -243,10 +241,10 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
                 toggle(openable[0].alias);
               }
             }}
-            placeholder="Filter by name"
+            placeholder="Filter by name or group"
             className="pr-24 pl-8"
             maxLength={100}
-            aria-label="Filter graphs by name"
+            aria-label="Filter graphs by name or group"
             aria-controls="graph-dialog-list"
             data-testid="graph-filter"
           />
@@ -269,21 +267,20 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
       <div ref={listRef} id="graph-dialog-list" className="min-h-0 flex-1 overflow-y-auto px-5 py-3" role="group" aria-label="Graphs">
         {matching.length === 0 ? (
           <div className="grid place-items-center gap-2 py-12 text-center text-sm text-muted-foreground">
-            <p>No graph’s name holds “{query}”.</p>
+            <p>No graph’s name or group holds “{query}”.</p>
             <Button variant="outline" size="sm" onClick={() => (setQuery(""), searchRef.current?.focus())}>
               Clear the filter
             </Button>
           </div>
         ) : (
-          groups.map((g) => (
-            <section key={g.key} className="mb-3 last:mb-0" data-group={g.key}>
-              <h3 className="mb-1 flex items-baseline gap-2 px-2">
-                <span className="text-xs font-medium">{g.title}</span>
-                <span className="text-[11px] text-muted-foreground tabular-nums">{g.rows.length}</span>
-                <span className="text-[11px] text-muted-foreground">· {g.sub}</span>
-              </h3>
-              <GraphList graphs={g.rows} open={draft} onToggle={toggle} onPick={(a) => (setDraft([a]), setNote(null))} query={query} canvas={p.open} theme={p.theme} />
-            </section>
+          tree.map((b) => (
+            <TreeBranch
+              key={b.key}
+              branch={b}
+              isOpen={isOpen}
+              onFlip={flip}
+              list={(graphs) => <GraphList graphs={graphs} open={draft} onToggle={toggle} onPick={(a) => (setDraft([a]), setNote(null))} query={query} canvas={p.open} theme={p.theme} />}
+            />
           ))
         )}
       </div>
@@ -319,6 +316,56 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
       </footer>
     </dialog>
   );
+}
+
+/**
+ * One branch of the picker's tree (a repository, or a level below it): a header that opens or closes it, with how many
+ * graphs it holds, then its own graphs and its branches. The repository's folder is the header's hover title.
+ */
+export function TreeBranch({
+  branch: b,
+  isOpen,
+  onFlip,
+  list,
+}: {
+  branch: Branch<GraphSummary>;
+  isOpen: (b: Branch<GraphSummary>) => boolean;
+  onFlip: (key: string) => void;
+  list: (graphs: GraphSummary[]) => ReactNode;
+}) {
+  const open = isOpen(b);
+  const root = b.depth === 0 ? (b.graphs[0] ?? first(b))?.repoRoot : null;
+  return (
+    <section className={cn(b.depth === 0 ? "mb-2 last:mb-0" : "ml-3 border-l pl-2")} data-branch={b.key} data-depth={b.depth} data-open={open || undefined}>
+      <button
+        type="button"
+        onClick={() => onFlip(b.key)}
+        aria-expanded={open}
+        className="flex h-7 w-full items-center gap-1.5 rounded-md px-1 text-left hover:bg-muted"
+        title={root ?? undefined}
+        data-testid="graph-branch"
+      >
+        <ChevronRight className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-150", open && "rotate-90")} aria-hidden />
+        <span className={cn("min-w-0 truncate", b.depth === 0 ? "text-xs font-semibold" : "text-xs font-medium")}>{b.label}</span>
+        <span className="text-[11px] text-muted-foreground tabular-nums" data-testid="branch-count">
+          {b.count}
+        </span>
+      </button>
+      {open ? (
+        <div className="space-y-0.5">
+          {b.graphs.length > 0 ? list(b.graphs) : null}
+          {b.children.map((c) => (
+            <TreeBranch key={c.key} branch={c} isOpen={isOpen} onFlip={onFlip} list={list} />
+          ))}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+/** The first graph anywhere under `b`. */
+function first(b: Branch<GraphSummary>): GraphSummary | undefined {
+  return b.graphs[0] ?? b.children.map(first).find(Boolean);
 }
 
 function leftNote(left: LeftOut): string | null {
@@ -445,7 +492,7 @@ export function GraphList({
                     "flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40",
                     blocked && "cursor-not-allowed opacity-60",
                   )}
-                  title={blocked ? `Up to ${MAX_OPEN} graphs open together` : g.state === "loaded" ? undefined : "Opening it loads it"}
+                  title={[g.path, blocked ? `Up to ${MAX_OPEN} graphs open together` : g.state === "loaded" ? null : "Opening it loads it"].filter(Boolean).join("\n") || undefined}
                   data-testid="graph-toggle"
                 >
                   <span
@@ -476,7 +523,7 @@ export function GraphList({
                 ) : null}
               </div>
             ) : (
-              <div className="space-y-0.5 rounded-md px-2 py-1.5 text-sm opacity-60" aria-disabled="true">
+              <div className="space-y-0.5 rounded-md px-2 py-1.5 text-sm opacity-60" aria-disabled="true" title={g.path ?? undefined}>
                 <div className="flex items-center gap-2">{head}</div>
                 <p className="text-[11px] text-muted-foreground">{g.reason}</p>
                 {g.fix ? <p className="font-mono text-[11px] break-all text-muted-foreground select-all">{g.fix}</p> : null}
