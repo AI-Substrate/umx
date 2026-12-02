@@ -99,8 +99,9 @@ the next write removes that redundant graph key, without deleting the record or 
 
 Lists loaded graphs: alias, id, path, node and edge counts, `kept_lines` (see Check below), when a command last
 used each one (`last_used`), the seconds until it unloads itself (`unloads_in_s`, none when idle unload is
-off), the `embedding` section, `effective_policy` and `downgraded` (see Embedding policy below), and
-`vectors_pending` (see `umx docs get embeddings`).
+off), the `embedding` section, `effective_policy` and `downgraded` (see Embedding policy below),
+`vectors_pending` (see `umx docs get embeddings`), and where each sits in a list of many graphs: `repo` (the folder
+holding `.git` above it), `repo_name` (that folder's name) and `group` (see Groups below).
 
     umx graph list
 
@@ -144,13 +145,33 @@ The daemon remembers every graph loaded on this machine, also after it unloads, 
   graph roots now, so umx does not look at it)
 - `last_loaded` (its last load here, a reload at daemon start included), and `nodes`, `edges` and `model` as
   they were when it last loaded or unloaded
-- `policy`, and `repo` (the folder holding `.git` above it)
+- `policy`, `repo` (the folder holding `.git` above it), `repo_name` and `group` (see Groups below)
 - `reload`: the exact command that loads it again, `umx graph load <path> --as <alias>`
 
-A graph that is not loaded and not open shows only its alias, id, path, state, folder, policy and reload, never
-its counts, model or repo. Its policy is the strictest of what it was at its last load, this machine's policy
+A graph that is not loaded and not open shows only its alias, id, path, state, folder, policy, repo, group and
+reload, never its counts or model, and its group comes from its folders, never its own `ontology.group`. Its policy is the strictest of what it was at its last load, this machine's policy
 record and its `graph.json` now, and a folder umx cannot read counts as secured. Loaded graphs show what
 `umx graph list` shows. The index keeps up to 64 graphs; past that, the oldest unloaded one is dropped.
+
+## Groups
+
+`graph list` and `graph list --all` place each graph the way the view's Choose graphs shows it: under its
+repository, then at most two levels of folders. The rule, worked out over the graphs the list shows:
+
+- The repository is the nearest folder above the graph's folder, or the graph's folder itself, that holds a `.git`
+  folder or file (a worktree or submodule has a file), inside the roots. `repo_name` is its name; a graph in no
+  repository has `repo` and `repo_name` null and no levels (the view says "Not in a repo").
+- The folders between the repository's top and the graph's own folder, without any named `graph` or `graphs` (any
+  case), less the folders every graph of that repository shares, give the levels: `group` is the first two. A
+  deeper graph sits in its second level's folder, and a repository with one graph has no levels.
+
+To place a graph by hand, give it `ontology.group` in graph.json: `"A"` or `"A/B"`, at most two names, each trimmed,
+none empty or longer than 64 characters. It replaces the graph's levels (its repository stays the one its folder is
+in) and takes no part in the shared folders. Edit it by hand; a loaded graph shows it from its next load. One that
+breaks the rule is ignored, the levels come from the folders, and `umx check` lists it (`group_invalid`). An older
+umx keeps the key as it is.
+
+    "ontology": { "group": "FY27/North", "types": [ ... ] }
 
 ## umx graph rename <alias> <new alias>
 
@@ -666,6 +687,7 @@ two provenance records with one key, both kept with the lower id in use,
 `duplicate_locator`, `locator_not_normalised`, `locator_field_kept`, `evidence_sources_field_kept`,
 `edge_reserved_field_in_use` for an edge with its own `updated` or `updated_by` field, which `umx edge edit` will
 not overwrite (rename it in edges.jsonl),
+`group_invalid` for an `ontology.group` that is not `"A"` or `"A/B"` (see Groups),
 `date_not_a_date` for a node's or edge's date field whose stored value is not a date in years 0001 to 9999 (subject
 `<id> <field>`; it loads as written and compares as text; also a warning, whose next sets a date),
 `recovery_conflict` for a cut-off write that cannot be finished, see Writes and crashes, or
@@ -701,7 +723,7 @@ reads only and never refuses: each kind it finds gives one hint (with the count,
 fixes it), and `data.lint.rows` lists every finding: `graph`, `kind`, `id` (the node's, an edge's, or null for
 graph.json) and `place`, named as a read's `secret_suspected` names it (`field:title`, `field:note`, `key:<i>`,
 `evidence:<i>`, `status_reason:<i>`, `status_evidence:<i>`, `evidence_removed:<i>`, `edge:<id>/evidence:<i>`,
-`edge:<id>/field <n>`, `graph:title`, `graph:purpose`, `graph:conventions` or `graph:descriptions`). A list entry is
+`edge:<id>/field <n>`, `graph:title`, `graph:purpose`, `graph:conventions`, `graph:group` or `graph:descriptions`). A list entry is
 named by its position, counted from 1 (`evidence:1` is the first pointer). A custom field is named by its place among
 the record's custom fields as its line holds them (a hand edit's order too), counted from 1 (`field 2`), never by its
 name, since a name may hold a term. A redact's candidates and an edge's `secret_suspected` number the same entry and
@@ -716,7 +738,7 @@ The kinds:
 - `terms` (`lint_terms`): a place holding a word from this machine's lint terms file (below), matched in any case
   with the redact's case fold (`ß` matches `ss`). Every text a read shows is scanned: titles, notes, custom fields
   and their names, keys, evidence, status reasons and pointers (with a redacted pointer's reason), the removal trail,
-  edge evidence and fields, and graph.json's title, purpose, conventions and descriptions, as the check read them.
+  edge evidence and fields, and graph.json's title, purpose, conventions, group and descriptions, as the check read them.
   The hint's first place is the row's id and place (`<id> field 2`).
 - `double_negatives` (`lint_double_negatives`): a title that says "lacks no" (or "lack no", "lacking no").
 - `raised_in_evidence` (`lint_raised_in_evidence`): a `raised_in` link whose node's evidence and anchor's evidence

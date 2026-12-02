@@ -245,7 +245,12 @@ through that network, install the exact version the `packageManager` pin names w
 ## Several graphs on one canvas
 
 The view shows up to 12 graphs at once as one canvas. "Choose graphs" in the sidebar (or the `G` key) opens a dialog
-that lists every graph, filtered as you type. Clicking a graph there checks or unchecks it; "only" selects that
+that lists every graph as a tree: repository, then up to two levels of folders, then the graphs, each branch with how
+many graphs it holds (`umx docs get graph`, Groups, says how umx places them; `ontology.group` in graph.json places one
+by hand). Repositories start open and levels closed, except a level holding a graph on the canvas; click a header to
+open or close it. Graphs in no repository sit under "Not in a repo". Typing filters every graph by its name, its
+repository or its levels, and opens each branch that holds a match. Resting the pointer on a graph shows its folder,
+and on a repository its top folder. Clicking a graph there checks or unchecks it; "only" selects that
 graph alone; "Select all loaded" selects every loaded graph that is not secured, and a saved scope (`umx scope list`)
 selects its members. Nothing opens until "Open N graphs"; opening none clears the canvas. Neither opens a secured graph: they count the
 secured graphs they left out ("1 secured graph left out") and never name them. A secured graph opens when the person
