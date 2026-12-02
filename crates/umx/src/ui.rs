@@ -862,6 +862,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)] // only the Unix-only refusal tests read a code
     fn code(issue: Result<PathBuf, Issue>) -> String {
         issue.unwrap_err().code().to_owned()
     }
