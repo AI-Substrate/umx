@@ -656,7 +656,7 @@ fn daemon(
     rows: &mut Vec<Row>,
 ) -> Option<Envelope> {
     let socket = &config.socket;
-    let subject = socket.display().to_string();
+    let subject = umx_conn::endpoint(socket);
     let down = || {
         let code = if managed {
             Code::DoctorServiceDown
