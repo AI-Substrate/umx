@@ -303,6 +303,8 @@ impl Drop for Instance {
 
 pub(crate) struct Listener {
     name: Vec<u16>,
+    /// Each instance's buffer, each way: [`BUFFER`], or smaller in a test.
+    buffer: u32,
     descriptor: Descriptor,
     next: Mutex<Option<Instance>>,
     nonblocking: AtomicBool,
@@ -314,8 +316,13 @@ impl Listener {
     }
 
     fn bind_name(name: &str) -> io::Result<Listener> {
+        Listener::bind_sized(name, BUFFER)
+    }
+
+    fn bind_sized(name: &str, buffer: u32) -> io::Result<Listener> {
         let listener = Listener {
             name: wide(name),
+            buffer,
             descriptor: Descriptor::owner_only()?,
             next: Mutex::new(None),
             nonblocking: AtomicBool::new(false),
@@ -356,8 +363,8 @@ impl Listener {
                 open,
                 mode,
                 PIPE_UNLIMITED_INSTANCES,
-                BUFFER,
-                BUFFER,
+                self.buffer,
+                self.buffer,
                 0,
                 &sa,
             )
@@ -717,6 +724,10 @@ impl Write for &Stream {
             WriteFile(h, ptr, len, null_mut(), ov)
         }) {
             Ok(k) if k > head => {
+                #[cfg(test)]
+                if k < out.len() {
+                    tests::PART_WAY.fetch_add(1, Ordering::SeqCst);
+                }
                 w.open -= (k - head) as u32;
                 Ok(k - head)
             }
@@ -746,5 +757,64 @@ impl Write for &Stream {
         let mut w = lock(&pipe.writing);
         let by = deadline(&pipe.write_timeout);
         pipe.drain(&mut w, by).1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Writes the pipe cut off part way (a timeout after the reader took some of a chunk).
+    pub(super) static PART_WAY: AtomicUsize = AtomicUsize::new(0);
+
+    /// Review (PR 101): a reply of several chunks, written as the daemon's write_reply does (each write at most 250
+    /// ms, the whole by a long deadline), to a reader that stalls and then reads slowly, arrives whole once shut and
+    /// dropped. The pipe's buffer is small, so a chunk waits in the write and is cut off part way: a write that said
+    /// all of it went would leave the rest for the shutdown's last 250 ms slice, and the reader would lose it.
+    #[test]
+    fn a_write_cut_off_part_way_says_only_what_went_and_the_reply_arrives_whole() {
+        let name = format!(r"\\.\pipe\umx-test-partway-{}", std::process::id());
+        let listener = Listener::bind_sized(&name, 512).unwrap();
+        let client = Stream::connect_name(&name).unwrap();
+        let server = listener.accept().unwrap();
+        let reply: Vec<u8> = (0..4 * 64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let sent = reply.clone();
+        let writer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut at = 0;
+            while at < sent.len() {
+                assert!(Instant::now() < deadline, "not all written by the deadline");
+                server
+                    .set_write_timeout(Some(Duration::from_millis(250)))
+                    .unwrap();
+                match (&server).write(&sent[at..]) {
+                    Ok(0) => panic!("write zero"),
+                    Ok(n) => at += n,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            let _ = server.shutdown(Shutdown::Both);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // About 80 KiB/s: a 64 KiB chunk takes about 0.8 s, past every 250 ms slice.
+        let mut got = Vec::new();
+        let mut piece = [0u8; 4096];
+        loop {
+            let n = (&client).read(&mut piece).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&piece[..n]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        writer.join().unwrap();
+        assert!(
+            PART_WAY.load(Ordering::SeqCst) > 0,
+            "no write was cut off part way, so this test never reached the case it guards"
+        );
+        assert_eq!(got.len(), reply.len(), "the reply lost its tail");
+        assert!(got == reply, "the reply's bytes changed");
     }
 }
