@@ -88,7 +88,10 @@ impl GraphDir {
     }
 
     pub fn join(&self, child: &str) -> Result<GraphDir, GraphDirError> {
-        GraphDir::parse(&alloc::format!("{}/{}", self.0, child))
+        // A root (`/`, `C:/`) already ends in `/`: `//x` would read as a Windows UNC path.
+        let sep = if self.0.ends_with('/') { "" } else { "/" };
+        let child = child.trim_start_matches('/');
+        GraphDir::parse(&alloc::format!("{}{sep}{child}", self.0))
     }
 }
 
@@ -666,6 +669,10 @@ mod tests {
         assert!(GraphDir::parse("C:/a").unwrap().is_within(&drive));
         assert!(!GraphDir::parse("D:/a").unwrap().is_within(&drive));
         assert_eq!(drive.join("g").unwrap().as_str(), "C:/g");
+        assert_eq!(
+            GraphDir::parse("/").unwrap().join("g").unwrap().as_str(),
+            "/g"
+        );
         for bad in [r"\\server\share\g", "//server/share", "C:g", "g"] {
             assert_eq!(
                 GraphDir::parse(bad),

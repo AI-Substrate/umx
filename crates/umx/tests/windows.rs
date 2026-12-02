@@ -148,8 +148,20 @@ fn a_graph_is_written_read_checked_and_survives_a_restart() {
     assert!(found(&after), "{}", after.to_json());
 
     home.ok(&["daemon", "stop"]);
-    let (down, code) = home.umx(&["daemon", "status"]);
-    assert_ne!(code, 0, "status after stop: {}", down.to_json());
+    // The stop is asked for; the daemon exits once its writer has drained.
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (down, _) = home.umx(&["daemon", "status"]);
+        if down.data["running"].as_bool() == Some(false) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "still running: {}",
+            down.to_json()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[test]
