@@ -561,112 +561,52 @@ mod win {
     /// every inheritable handle this process holds, and this process was itself started holding its caller's (a
     /// shell or an agent's harness that captures the output): the long-lived child would keep that caller's pipe
     /// open, and the caller would wait for it to exit.
+    // CONTROL ONLY (never merged): the 0.6.4 spawn behind the new signature, to show the new test fails without the fix.
     pub(crate) fn spawn_detached(
         command: &Command,
         output: Option<&std::fs::File>,
     ) -> io::Result<Detached> {
-        let nul_in = std::fs::File::open("NUL")?;
-        let nul_out = std::fs::OpenOptions::new().write(true).open("NUL")?;
-        let out = output.unwrap_or(&nul_out);
-        let stdin = inheritable(nul_in.as_raw_handle())?;
-        let stdout = inheritable(out.as_raw_handle())?;
-        let stderr = inheritable(out.as_raw_handle())?;
-        let handles = [stdin.0, stdout.0, stderr.0];
-
-        let program = command.get_program();
-        let mut line = Vec::new();
-        push_arg(&mut line, program, true);
-        for arg in command.get_args() {
-            line.push(32);
-            push_arg(&mut line, arg, false);
-        }
-        line.push(0);
-        let application: Option<Vec<u16>> = std::path::Path::new(program)
-            .is_absolute()
-            .then(|| program.encode_wide().chain(Some(0)).collect());
-        let mut env = environment(command)?;
-
-        let mut size = 0usize;
-        // SAFETY: a size query: no list is written, and `size` receives the bytes one attribute needs.
-        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size) };
-        let mut list = vec![0u64; size.div_ceil(8).max(1)];
-        let list_ptr = list.as_mut_ptr().cast::<core::ffi::c_void>();
-        // SAFETY: `list` holds at least `size` bytes, 8-aligned, and lives until DeleteProcThreadAttributeList.
-        if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut size) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        struct List(*mut core::ffi::c_void);
-        impl Drop for List {
-            fn drop(&mut self) {
-                // SAFETY: initialised above and deleted once, here.
-                unsafe { DeleteProcThreadAttributeList(self.0) };
+        use std::process::Stdio;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut c = Command::new(command.get_program());
+        c.args(command.get_args());
+        for (k, v) in command.get_envs() {
+            match v {
+                Some(v) => {
+                    c.env(k, v);
+                }
+                None => {
+                    c.env_remove(k);
+                }
             }
         }
-        let _list = List(list_ptr);
-        // SAFETY: `handles` is open, inheritable and outlives CreateProcessW below, as the attribute requires.
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                list_ptr,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                handles.as_ptr().cast(),
-                std::mem::size_of_val(&handles),
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // SAFETY: plain data; zero is valid for every field.
-        let mut info: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-        info.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        info.StartupInfo.hStdInput = stdin.0;
-        info.StartupInfo.hStdOutput = stdout.0;
-        info.StartupInfo.hStdError = stderr.0;
-        info.lpAttributeList = list_ptr;
-        let flags = EXTENDED_STARTUPINFO_PRESENT
-            | CREATE_UNICODE_ENVIRONMENT
-            | CREATE_NO_WINDOW
-            | CREATE_NEW_PROCESS_GROUP;
-        let mut spawn = |flags| {
-            // SAFETY: plain data; zero is valid.
-            let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: every pointer is valid for the call: the NUL-ended application name and command line (which
-            // CreateProcessW may write to), the environment block, and `info` with its attribute list and handles.
-            let ok = unsafe {
-                CreateProcessW(
-                    application
-                        .as_ref()
-                        .map_or(std::ptr::null(), |a| a.as_ptr()),
-                    line.as_mut_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    1,
-                    flags,
-                    env.as_mut_ptr().cast(),
-                    std::ptr::null(),
-                    &info.StartupInfo,
-                    &mut process,
-                )
-            };
-            if ok == 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(process)
+        c.stdin(Stdio::null());
+        match output {
+            Some(f) => {
+                c.stdout(f.try_clone()?).stderr(f.try_clone()?);
             }
-        };
-        let process = match spawn(flags | CREATE_BREAKAWAY_FROM_JOB) {
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => spawn(flags),
+            None => {
+                c.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        }
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: as in 0.6.4.
+            let handle = unsafe { GetStdHandle(which) };
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                // SAFETY: as in 0.6.4.
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+            }
+        }
+        let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        let child = match c.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB).spawn() {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => c.creation_flags(flags).spawn(),
             other => other,
         }?;
-        drop(Owned(process.hThread));
-        Ok(Detached {
-            pid: process.dwProcessId,
-            process: Owned(process.hProcess),
-        })
+        let process = inheritable(child.as_raw_handle())?;
+        Ok(Detached { pid: child.id(), process })
     }
 
     /// A tool's stdout, read by a helper thread so it never blocks: WouldBlock when nothing is there yet, Ok(0) at
