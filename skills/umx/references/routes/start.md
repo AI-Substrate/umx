@@ -50,6 +50,17 @@ Job: umx is not running, or you are new to it.
    **usage 102**: on Linux with an NVIDIA GPU, a umx built with `--features cuda` embeds on CUDA (doctor shows
    `(cuda)`); with no device it says `cpu: this cuda build found no CUDA device` and runs on the CPU.
 
+**usage 237**, on Windows: umx is the native `umx.exe`; no WSL is needed (WSL 2 only when the human asked for
+`install.ps1 -Wsl`). The program is `%LOCALAPPDATA%\Programs\umx\umx.exe`, on the user `PATH` (a terminal opened before
+the install does not see it yet); umx's home is `%USERPROFILE%\.umx` (`UMX_HOME` overrides it), the default roots are
+`%USERPROFILE%` and the temp folder, and `UMX_ROOTS` separates folders with `;`. PowerShell and Git Bash both work:
+set JSON output with `$env:UMX_OUTPUT = 'json'` in PowerShell, `export UMX_OUTPUT=json` in Git Bash, and give paths as
+`C:\...` or `C:/...` (in Git Bash, `cygpath -m` turns `/c/...` into that). The daemon listens on a named pipe only
+this Windows account can open, not a socket file: `umx daemon status` says whether it runs and names the pipe.
+The service is the HKCU Run key: `umx daemon service` shows `installed` and the `program` it starts at sign-in, and
+`umx doctor`'s service row names `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It starts the daemon at
+each sign-in but does not restart it after a crash: when `running` is false, `umx daemon install` starts it again.
+
 Then hand over: making or changing a graph is `/umx build`; turning a source into nodes is `/umx ingest`;
 asking a graph a question is `/umx explore`.
 

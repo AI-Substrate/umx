@@ -31,6 +31,11 @@ JSON output with `$env:UMX_OUTPUT = 'json'`. Only when the person wants umx insi
 `& ([scriptblock]::Create((irm https://github.com/AI-Substrate/umx/releases/latest/download/install.ps1))) -Wsl` and
 use umx in a WSL terminal.
 
+After a Windows install, umx's home is `%USERPROFILE%\.umx`; PowerShell and Git Bash both run `umx` (give paths as
+`C:\...` or `C:/...`). Check the daemon with `umx daemon status` (it names the named pipe the daemon listens on) and
+the service with `umx daemon service` and `umx doctor` (the HKCU Run key, which starts the daemon at sign-in but not
+after a crash: then run `umx daemon install`).
+
 ## Don't
 
 Don't run the install line without asking when `umx version` already works: it restarts the running daemon, which
