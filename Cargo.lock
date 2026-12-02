@@ -877,6 +877,7 @@ version = "0.6.3"
 dependencies = [
  "umx-cli",
  "umx-compose",
+ "umx-conn",
  "umx-core",
  "umx-daemon",
  "umx-fakes",
@@ -902,6 +903,7 @@ dependencies = [
  "serde_json",
  "umx-contracts",
  "umx-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

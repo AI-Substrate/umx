@@ -343,7 +343,12 @@ fn a_fake_api_key_warns_and_never_reaches_the_hosted_embedder_across_a_restart()
     let file = root.join("home/allows/secret-allows.json");
     let text = fs::read_to_string(&file).unwrap();
     assert!(!text.contains(&k1) && !text.contains(&k1[4..12]), "{text}");
-    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+    // Unix mode bits; on Windows the file inherits the profile's ACL (ruling 7).
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::mode(&fs::metadata(&file).unwrap()) & 0o777,
+        0o600
+    );
 
     // Restart: a new daemon over the same home; node one's vectors are gone so it is embedded again.
     // Stop the old daemon for real first (R120-4): its writer applies everything queued before the stop and then

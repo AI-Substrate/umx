@@ -60,7 +60,7 @@ mod verbs;
 pub use doctor::{Skill, doctor};
 pub use models::models_fetch;
 pub use restart::restart;
-pub use service::{install, service, service_status, uninstall};
+pub use service::{install, service, service_detach, service_status, uninstall};
 pub use umx_compose::Config;
 use umx_protocol::{
     Build, CANDIDATE_ID, CANDIDATE_TITLE, Code, Envelope, Fill, Issue, MAX_FRAME, MAX_REPLY, Op,

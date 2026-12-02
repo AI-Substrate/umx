@@ -1,6 +1,4 @@
 use std::io::{ErrorKind, Read};
-use std::os::fd::AsFd;
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -172,7 +170,16 @@ fn spawn_retrying(command: &mut Command, deadline: Instant) -> Result<Child, Fai
                         .min(deadline.saturating_duration_since(Instant::now())),
                 );
             }
-            other => return other.map_err(|error| Failed::Spawn(error.kind())),
+            Ok(mut child) => {
+                // Windows: the job that stops the tool and its children. Unix set the group on the command.
+                if let Err(error) = crate::sys::own_group(&child) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Failed::Spawn(error.kind()));
+                }
+                return Ok(child);
+            }
+            Err(error) => return Err(Failed::Spawn(error.kind())),
         }
     }
 }
@@ -198,8 +205,8 @@ pub(crate) fn run_until(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+        .stderr(Stdio::null());
+    crate::sys::own_group_command(&mut command);
     #[cfg(test)]
     let spawn_gate = SPAWN_RETURN_GATE.with(|gate| gate.borrow_mut().take());
     #[cfg(test)]
@@ -251,8 +258,8 @@ fn run_spawned(
 ) -> Result<Ran, Failed> {
     let child = owned.child.as_mut().expect("owned child");
     let pid = child.id();
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    crate::sys::set_nonblocking(stdout.as_fd()).map_err(|_| Failed::Read)?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut stdout = crate::sys::nonblocking_stdout(stdout).map_err(|_| Failed::Read)?;
     let mut output = Vec::new();
     let mut eof = false;
     loop {
@@ -318,10 +325,51 @@ fn pause(by: Instant) {
     std::thread::sleep(Duration::from_millis(2).min(by.saturating_duration_since(Instant::now())));
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    const CMD: &str = r"C:\Windows\System32\cmd.exe";
+
+    #[test]
+    fn a_tool_s_output_is_read_to_the_end() {
+        let mut command = Command::new(CMD);
+        command.args(["/D", "/C", "echo hello"]);
+        let ran = run(
+            command,
+            Instant::now() + Duration::from_secs(60),
+            Some(1024),
+        )
+        .unwrap();
+        assert!(ran.status.success());
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "hello");
+    }
+
+    #[test]
+    fn a_tool_past_its_deadline_is_stopped_with_what_it_started() {
+        // cmd starts ping as its child; stopping the job must end both, so the run returns at the deadline.
+        let mut command = Command::new(CMD);
+        command.args(["/D", "/C", "ping -n 60 127.0.0.1"]);
+        let start = Instant::now();
+        let ran = run(command, start + Duration::from_millis(500), None);
+        assert!(matches!(ran, Err(Failed::Timeout)), "{:?}", ran.err());
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(
+            finish_tools(Instant::now() + Duration::from_secs(20)),
+            "the stopped tree was reaped"
+        );
+    }
+}
+
+#[cfg(all(test, unix))] // drives /bin/sh, /bin/ps and Unix process groups; windows_tests covers Windows
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

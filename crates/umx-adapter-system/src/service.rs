@@ -4,6 +4,9 @@
 //! `/bin/systemctl`), or `UMX_SERVICE_TOOL`. It is never run through a shell, its stderr is discarded and it is
 //! stopped after [`TOOL_TIMEOUT`]. A tool failure is [`ServiceError::Failed`] and stops the change: only launchctl's
 //! documented "no such service" result counts as not loaded. Nothing here needs root.
+//!
+//! run-key.service-manager (Windows, ruling 6): the login start is a value in the user's HKCU Run key, and the
+//! daemon runs detached (no console window) in a named Job Object, which gives its pid and stops it. No admin.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -97,7 +100,6 @@ fn check_paths(spec: &ServiceSpec) -> Result<(), ServiceError> {
 /// Writes `text` to `path` through a temp file and a rename, mode 0644 (launchd refuses a group- or
 /// world-writable plist). Creates the folder if needed.
 fn write_unit(path: &Path, text: &str) -> Result<(), ServiceError> {
-    use std::os::unix::fs::PermissionsExt;
     let failed = |what: &str, e: std::io::Error| {
         ServiceError::Failed(format!("{what} {} ({:?})", path.display(), e.kind()))
     };
@@ -106,12 +108,14 @@ fn write_unit(path: &Path, text: &str) -> Result<(), ServiceError> {
     }
     let tmp = path.with_extension("umx-tmp");
     fs::write(&tmp, text).map_err(|e| failed("write", e))?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))
-        .and_then(|()| fs::rename(&tmp, path))
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            failed("write", e)
-        })
+    #[cfg(unix)]
+    let mode = fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+    #[cfg(windows)]
+    let mode = Ok(());
+    mode.and_then(|()| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        failed("write", e)
+    })
 }
 
 fn read_unit(path: &Path) -> Result<Option<String>, ServiceError> {
@@ -509,7 +513,7 @@ impl ServiceManager for Systemd {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // stub launchctl and systemctl are shell scripts; run_key_tests covers Windows
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -904,5 +908,420 @@ WantedBy=default.target
             Err(ServiceError::Failed(m)) => assert!(m.contains("not found"), "{m}"),
             other => panic!("{other:?}"),
         }
+    }
+}
+
+#[cfg(windows)]
+pub use run_key::RunKey;
+
+#[cfg(windows)]
+mod run_key {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    use umx_core::ports::{ServiceError, ServiceManager, ServiceSpec, ServiceState};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+
+    use crate::sys::Job;
+
+    /// run-key.service-manager: `HKCU\<key>` value `umx` holds `"<program>" daemon start --service`, which Windows
+    /// runs at every login. That start finds no daemon in the job and starts one detached (see
+    /// [`RunKey::restart`]). A Run key cannot set environment variables, so the service runs the default UMX_HOME
+    /// (`%USERPROFILE%\.umx`) only. Crash restarts are not offered (launchd's KeepAlive has no Run key equivalent):
+    /// the next login, `umx daemon install` or `umx daemon restart` starts it again.
+    pub struct RunKey {
+        key: &'static str,
+        home: PathBuf,
+        sandbox: bool,
+    }
+
+    impl RunKey {
+        /// The key Windows runs at login.
+        pub const KEY: &'static str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+        /// The key when the tool is overridden away from the default home (tests): nothing runs it, and the adapter
+        /// starts and stops no process, as a stub launchctl starts none.
+        pub const SANDBOX_KEY: &'static str = r"Software\umx-sandbox\Run";
+        const VALUE: &'static str = "umx";
+
+        /// `home` is the UMX_HOME the service runs: the default one, or a test's own with `sandbox`.
+        pub fn new(home: PathBuf, sandbox: bool) -> RunKey {
+            RunKey {
+                key: if sandbox {
+                    Self::SANDBOX_KEY
+                } else {
+                    Self::KEY
+                },
+                home,
+                sandbox,
+            }
+        }
+
+        /// The job the service's daemon runs in, named from its home so two homes never share one.
+        fn job_name(&self) -> String {
+            job_name(&self.home)
+        }
+
+        fn command(program: &str) -> String {
+            format!("\"{program}\" daemon start --service")
+        }
+
+        /// The home as `umx daemon install` names it: canonical, long names, no `\\?\` prefix.
+        fn home_text(&self) -> Option<String> {
+            let home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
+            let text = home.to_str()?;
+            Some(text.strip_prefix(r"\\?\").unwrap_or(text).to_owned())
+        }
+
+        fn spec_of(&self, value: &str) -> Option<ServiceSpec> {
+            let program = value.strip_prefix('"')?.split('"').next()?.to_owned();
+            let home = self.home_text()?;
+            Some(ServiceSpec {
+                program,
+                log: self.home.join("daemon.log").to_str()?.to_owned(),
+                home,
+                path: None,
+                background: false,
+            })
+        }
+
+        /// The running daemon's pid: the first process in the service's job.
+        fn pid(&self) -> Result<Option<u32>, ServiceError> {
+            match Job::open(&self.job_name()) {
+                Ok(None) => Ok(None),
+                Ok(Some(job)) => Ok(job
+                    .processes()
+                    .map_err(failed("read the umx job"))?
+                    .first()
+                    .copied()),
+                Err(e) => Err(failed("open the umx job")(e)),
+            }
+        }
+
+        fn stop(&self) -> Result<(), ServiceError> {
+            if let Some(job) = Job::open(&self.job_name()).map_err(failed("open the umx job"))? {
+                job.terminate().map_err(failed("stop the umx job"))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn failed(what: &'static str) -> impl Fn(std::io::Error) -> ServiceError {
+        move |e| ServiceError::Failed(format!("{what} ({:?})", e.kind()))
+    }
+
+    /// `Local\umx-daemon-<FNV-1a of the lower-cased home>`: one per home and session.
+    pub fn job_name(home: &Path) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in home.to_string_lossy().to_lowercase().bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        format!(r"Local\umx-daemon-{hash:016x}")
+    }
+
+    /// A path the Run value can carry: absolute, with no quote or control character.
+    fn run_key_safe(path: &str) -> bool {
+        Path::new(path).is_absolute() && !path.chars().any(|c| c.is_control() || c == '"')
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// An open registry key, closed on drop.
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: the key is open and closed only here.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn reg_error(what: &str, code: u32) -> ServiceError {
+        ServiceError::Failed(format!("{what} (Windows error {code})"))
+    }
+
+    impl Key {
+        /// None when the key does not exist.
+        fn open(path: &str) -> Result<Option<Key>, ServiceError> {
+            let path = wide(path);
+            let mut key: HKEY = std::ptr::null_mut();
+            // SAFETY: the path is NUL-terminated and outlives the call; `key` is written on success.
+            let rc = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    &mut key,
+                )
+            };
+            match rc {
+                ERROR_SUCCESS => Ok(Some(Key(key))),
+                ERROR_FILE_NOT_FOUND => Ok(None),
+                rc => Err(reg_error("open the Run key", rc)),
+            }
+        }
+
+        fn create(path: &str) -> Result<Key, ServiceError> {
+            let path = wide(path);
+            let mut key: HKEY = std::ptr::null_mut();
+            // SAFETY: as in open; class, security and disposition may be null.
+            let rc = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    std::ptr::null(),
+                    &mut key,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc == ERROR_SUCCESS {
+                Ok(Key(key))
+            } else {
+                Err(reg_error("create the Run key", rc))
+            }
+        }
+
+        /// The string value `name`, or None when there is none.
+        fn get(&self, name: &str) -> Result<Option<String>, ServiceError> {
+            let name = wide(name);
+            let mut buf = vec![0u16; 4096];
+            let mut bytes = (buf.len() * 2) as u32;
+            let mut kind = 0u32;
+            // SAFETY: `buf` holds `bytes` bytes; the call writes at most that many and sets `bytes`.
+            let rc = unsafe {
+                RegQueryValueExW(
+                    self.0,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    &mut kind,
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            match rc {
+                ERROR_SUCCESS if kind == REG_SZ => {
+                    let units = &buf[..(bytes as usize / 2)];
+                    let text = String::from_utf16_lossy(units);
+                    Ok(Some(text.trim_end_matches('\0').to_owned()))
+                }
+                ERROR_SUCCESS => Ok(Some(String::new())),
+                ERROR_FILE_NOT_FOUND => Ok(None),
+                rc => Err(reg_error("read the Run value", rc)),
+            }
+        }
+
+        fn set(&self, name: &str, value: &str) -> Result<(), ServiceError> {
+            let (name, value) = (wide(name), wide(value));
+            // SAFETY: both are NUL-terminated; the size counts the value's bytes with its NUL.
+            let rc = unsafe {
+                RegSetValueExW(
+                    self.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    value.as_ptr().cast(),
+                    (value.len() * 2) as u32,
+                )
+            };
+            if rc == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(reg_error("write the Run value", rc))
+            }
+        }
+
+        fn delete(&self, name: &str) -> Result<(), ServiceError> {
+            let name = wide(name);
+            // SAFETY: the name is NUL-terminated.
+            match unsafe { RegDeleteValueW(self.0, name.as_ptr()) } {
+                ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+                rc => Err(reg_error("remove the Run value", rc)),
+            }
+        }
+    }
+
+    impl RunKey {
+        fn value(&self) -> Result<Option<String>, ServiceError> {
+            match Key::open(self.key)? {
+                Some(key) => key.get(Self::VALUE),
+                None => Ok(None),
+            }
+        }
+
+        /// Starts `<program> daemon start --service` for this home: detached, no window, output appended to
+        /// daemon.log, in the service's job. `UMX_SERVICE_CHILD` tells that start it is the daemon, not a login start.
+        fn start(&self, program: &str) -> Result<(), ServiceError> {
+            let log = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.home.join("daemon.log"))
+                .map_err(failed("open daemon.log"))?;
+            let err = log.try_clone().map_err(failed("open daemon.log"))?;
+            let mut command = Command::new(program);
+            command
+                .args(["daemon", "start", "--service"])
+                .env("UMX_HOME", &self.home)
+                .env("UMX_SERVICE_CHILD", "1")
+                .stdin(Stdio::null())
+                .stdout(log)
+                .stderr(err);
+            let job = match Job::open(&self.job_name()).map_err(failed("open the umx job"))? {
+                Some(job) => job,
+                None => {
+                    Job::new(false, Some(&self.job_name())).map_err(failed("make the umx job"))?
+                }
+            };
+            let child =
+                crate::sys::spawn_detached(&mut command).map_err(failed("start the umx daemon"))?;
+            if let Err(e) = job.assign(&child) {
+                let _ = crate::sys::terminate_pid(child.id());
+                return Err(failed("put the umx daemon in its job")(e));
+            }
+            // The job keeps its name while the daemon runs in it: this handle may close now.
+            Ok(())
+        }
+    }
+
+    impl ServiceManager for RunKey {
+        fn adapter_id(&self) -> &'static str {
+            "run-key.service-manager"
+        }
+
+        fn status(&self) -> Result<ServiceState, ServiceError> {
+            let Some(value) = self.value()? else {
+                return Ok(ServiceState::NotInstalled);
+            };
+            Ok(ServiceState::Installed {
+                spec: self.spec_of(&value),
+                loaded: true,
+                pid: self.pid()?,
+            })
+        }
+
+        fn install(&self, spec: &ServiceSpec) -> Result<(), ServiceError> {
+            for path in [&spec.program, &spec.home, &spec.log] {
+                if !run_key_safe(path) {
+                    return Err(ServiceError::BadPath(path.clone()));
+                }
+            }
+            if !self
+                .home_text()
+                .is_some_and(|h| h.eq_ignore_ascii_case(&spec.home))
+            {
+                return Err(ServiceError::Failed(
+                    "on Windows the login service runs only the default UMX_HOME (%USERPROFILE%\\.umx)".into(),
+                ));
+            }
+            if let Some(value) = self.value()?
+                && self
+                    .spec_of(&value)
+                    .is_none_or(|f| f.program != spec.program)
+            {
+                return Err(ServiceError::Conflict {
+                    found: self.spec_of(&value),
+                });
+            }
+            Key::create(self.key)?.set(Self::VALUE, &Self::command(&spec.program))?;
+            if self.sandbox {
+                return Ok(());
+            }
+            // As launchd's bootout and bootstrap: a running service daemon is replaced by the installed binary.
+            self.stop()?;
+            self.start(&spec.program)
+        }
+
+        fn uninstall(&self) -> Result<(), ServiceError> {
+            if !self.sandbox {
+                self.stop()?;
+            }
+            match Key::open(self.key)? {
+                Some(key) => key.delete(Self::VALUE),
+                None => Ok(()),
+            }
+        }
+
+        fn restart(&self) -> Result<(), ServiceError> {
+            let Some(spec) = self.value()?.and_then(|v| self.spec_of(&v)) else {
+                return Err(ServiceError::Failed(
+                    "the umx Run value is not installed".into(),
+                ));
+            };
+            if self.sandbox {
+                return Ok(());
+            }
+            self.stop()?;
+            self.start(&spec.program)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod run_key_tests {
+    use super::RunKey;
+    use umx_core::ports::{ServiceManager, ServiceSpec, ServiceState};
+
+    #[test]
+    fn a_sandbox_install_round_trips_and_uninstalls() {
+        let home = std::env::temp_dir().join(format!("umx-runkey-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let key = RunKey::new(home.clone(), true);
+        let _ = key.uninstall();
+        assert_eq!(key.status().unwrap(), ServiceState::NotInstalled);
+        // As `umx daemon install` names it: canonical (the temp folder may be an 8.3 short name), no \\?\.
+        let canonical = std::fs::canonicalize(&home).unwrap();
+        let canonical = canonical.to_str().unwrap();
+        let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(canonical);
+        let spec = ServiceSpec {
+            program: r"C:\Program Files\umx\umx.exe".into(),
+            home: canonical.into(),
+            log: format!(r"{canonical}\daemon.log"),
+            path: None,
+            background: false,
+        };
+        key.install(&spec).unwrap();
+        match key.status().unwrap() {
+            ServiceState::Installed {
+                spec: Some(found),
+                loaded: true,
+                pid: None,
+            } => {
+                assert_eq!(
+                    (found.program, found.home),
+                    (spec.program.clone(), spec.home.clone())
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+        let other = ServiceSpec {
+            program: r"C:\other\umx.exe".into(),
+            ..spec.clone()
+        };
+        assert!(matches!(
+            key.install(&other),
+            Err(umx_core::ports::ServiceError::Conflict { .. })
+        ));
+        let quoted = ServiceSpec {
+            program: r#"C:\a"b\umx.exe"#.into(),
+            ..spec.clone()
+        };
+        assert!(matches!(
+            key.install(&quoted),
+            Err(umx_core::ports::ServiceError::BadPath(_))
+        ));
+        key.uninstall().unwrap();
+        assert_eq!(key.status().unwrap(), ServiceState::NotInstalled);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

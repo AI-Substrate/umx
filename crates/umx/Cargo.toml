@@ -28,6 +28,7 @@ umx-compose.workspace = true
 umx-core.workspace = true
 
 [dev-dependencies]
+umx-conn.workspace = true
 umx-fakes.workspace = true
 
 [features]

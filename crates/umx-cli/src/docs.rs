@@ -531,6 +531,14 @@ lookup, with fixed arguments and no shell. `UMX_SERVICE_TOOL` names another one 
 `umx daemon status` and `umx doctor` show the tool in use. With `UMX_SERVICE_TOOL` set and `UMX_HOME` not
 `~/.umx`, the service gets a sandbox label (`dev.umx.daemon.sandbox`, `umx-sandbox.service`), so an override can
 never rewrite the real service.
+
+On Windows the service is a value named `umx` in your `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run` key
+(no admin needed), which runs `umx daemon start --service` at every login. That start runs the daemon in the
+background with no window, its output appended to `%USERPROFILE%\\.umx\\daemon.log`, and returns. A Run key cannot
+set environment variables, so the service runs the default `UMX_HOME` (`%USERPROFILE%\\.umx`) only, and it does not
+come back by itself after a crash: the next login, `umx daemon install` or `umx daemon restart` starts it again.
+It sees your login environment, `PATH` included. With `UMX_SERVICE_TOOL` set and `UMX_HOME` elsewhere, it uses
+the `HKCU\\Software\\umx-sandbox\\Run` key, which nothing runs, and starts no daemon.
 "
     .to_owned()
 }

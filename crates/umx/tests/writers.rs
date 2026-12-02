@@ -28,9 +28,15 @@ impl Drop for Daemon {
     }
 }
 
-/// A short UMX_HOME (the socket path limit is 104 bytes) that is also the only graph root.
+/// A short UMX_HOME (the socket path limit is 104 bytes) that is also the only graph root. Windows has no socket
+/// file (a named pipe), so its per-user temp folder serves.
 fn home() -> PathBuf {
-    let path = PathBuf::from(format!("/tmp/umx-w-{}", std::process::id()));
+    let top = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        PathBuf::from("/tmp")
+    };
+    let path = top.join(format!("umx-w-{}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).unwrap();
     path

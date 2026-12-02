@@ -16,10 +16,12 @@ pub(crate) fn this_spec(config: &Config) -> Result<ServiceSpec, Issue> {
         |reason: &'static str| Issue::fill(Code::ServiceFailed, &[("reason", Fill::word(reason))]);
     owner_only_dir(&config.home, config.uid)
         .map_err(|_| failed("UMX_HOME is not an owner-only folder (chmod 700 it)"))?;
-    let home =
-        std::fs::canonicalize(&config.home).map_err(|_| failed("UMX_HOME cannot be resolved"))?;
+    let home = std::fs::canonicalize(&config.home)
+        .map(plain)
+        .map_err(|_| failed("UMX_HOME cannot be resolved"))?;
     let program = std::env::current_exe()
         .and_then(std::fs::canonicalize)
+        .map(plain)
         .map_err(|_| failed("the path of this umx binary cannot be resolved"))?;
     let text = |p: &Path| {
         p.to_str()
@@ -35,10 +37,26 @@ pub(crate) fn this_spec(config: &Config) -> Result<ServiceSpec, Issue> {
     })
 }
 
+/// A canonical path without Windows' verbatim `\\?\` prefix, as a person writes it and a Run key can carry
+/// (`C:\Users\me\.umx`). Unchanged elsewhere, and for a verbatim path that is not a drive path (a UNC share).
+fn plain(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return std::path::PathBuf::from(rest);
+    }
+    path
+}
+
 /// The PATH the service gets: this shell's search path, so the service finds `az` and `azd` as this shell does
 /// (launchd gives an agent almost none). Entries a unit file cannot carry safely, or that are not absolute, are left
 /// out, as are repeats; None when nothing is left.
 fn service_path(dirs: &[std::path::PathBuf]) -> Option<String> {
+    // Windows: the Run key's start inherits the login environment, PATH included; nothing to carry.
+    if cfg!(windows) {
+        return None;
+    }
     let mut kept: Vec<&str> = Vec::new();
     for dir in dirs.iter().filter_map(|d| d.to_str()) {
         if umx_core::ports::unit_safe(dir) && !dir.contains(':') && !kept.contains(&dir) {
@@ -84,6 +102,29 @@ pub fn install(config: &Config) -> Envelope {
         Ok(()) => Envelope::ok(CMD, json!({ "service": state(config, &services) })),
         Err(e) => Envelope::fail(CMD, issue(&e)),
     }
+}
+
+/// The login start on Windows (ruling 6): the Run key runs `umx daemon start --service` in a console window, so it
+/// starts the service's daemon detached (no window, output to daemon.log) and returns at once. It stands aside (Ok)
+/// when the service's daemon is running already. None when this is not that start: not Windows, or this process is
+/// the detached daemon itself (`UMX_SERVICE_CHILD`).
+pub fn service_detach(config: &Config) -> Option<Envelope> {
+    const CMD: &str = "daemon start";
+    if !cfg!(windows) || config.service_child {
+        return None;
+    }
+    let services = umx_compose::compose(mode(), config);
+    let agent = services.service();
+    Some(match agent.status() {
+        Ok(ServiceState::Installed { pid: Some(_), .. }) => {
+            Envelope::ok(CMD, json!({ "service": state(config, &services) }))
+        }
+        Ok(_) => match agent.restart() {
+            Ok(()) => Envelope::ok(CMD, json!({ "service": state(config, &services) })),
+            Err(e) => Envelope::fail(CMD, issue(&e)),
+        },
+        Err(e) => Envelope::fail(CMD, issue(&e)),
+    })
 }
 
 /// `umx daemon uninstall`: stops the service and removes its file. Nothing installed is not an error. The log and

@@ -126,8 +126,12 @@ pub struct Config {
     /// macOS or `/usr/bin/systemctl` (else `/bin/systemctl`) on Linux; never a PATH lookup.
     pub service_tool: String,
     /// True when `UMX_SERVICE_TOOL` is set and `UMX_HOME` is not `$HOME/.umx`: the service then uses a sandbox
-    /// label (`dev.umx.daemon.sandbox`, `umx-sandbox.service`), so an override can never rewrite the real service.
+    /// label (`dev.umx.daemon.sandbox`, `umx-sandbox.service`, or on Windows the `Software\umx-sandbox\Run` key), so
+    /// an override can never rewrite the real service.
     pub service_sandbox: bool,
+    /// Windows: `UMX_SERVICE_CHILD` is set, so this `daemon start --service` is the daemon the service started
+    /// detached, not the login start that starts it (ruling 6). Always false elsewhere.
+    pub service_child: bool,
     /// This process's effective uid, read once (the daemon's owner checks, launchd's `gui/<uid>` domain).
     pub uid: Option<u32>,
     /// The bytes of cited files one `umx doctor` run reads (usage 220): [`DOCTOR_SOURCE_BUDGET`], or less with
@@ -140,7 +144,9 @@ pub const DOCTOR_SOURCE_BUDGET: u64 = 256 * 1024 * 1024;
 
 /// The service tool when `UMX_SERVICE_TOOL` is not set.
 pub fn default_service_tool() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+    } else if cfg!(target_os = "macos") {
         "/bin/launchctl"
     } else if !std::path::Path::new("/usr/bin/systemctl").exists()
         && std::path::Path::new("/bin/systemctl").exists()
@@ -204,6 +210,7 @@ impl Config {
             flowspace3_dir,
             service_tool: default_service_tool().to_owned(),
             service_sandbox: false,
+            service_child: false,
             uid: umx_adapter_system::effective_uid(),
             doctor_source_budget: DOCTOR_SOURCE_BUDGET,
             home,
@@ -298,10 +305,12 @@ impl Config {
     /// does not parse, leaves no roots at all (fail closed) and sets `config_closed`.
     #[expect(clippy::disallowed_methods, reason = "the one env loader (d-9)")]
     pub fn from_env() -> Self {
+        // The user's own folder: HOME, or USERPROFILE on Windows (ruling 7: %USERPROFILE%\.umx).
+        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let home = std::env::var_os("UMX_HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".umx")))
+            .or_else(|| std::env::var_os(home_var).map(|h| PathBuf::from(h).join(".umx")))
             .unwrap_or_else(|| PathBuf::from(".umx"));
         let json = match std::env::var("UMX_OUTPUT").as_deref() {
             Ok("json") => Some(true),
@@ -309,7 +318,7 @@ impl Config {
             _ => None,
         };
         let default_roots = clean_roots(
-            std::env::var("HOME")
+            std::env::var(home_var)
                 .ok()
                 .into_iter()
                 .chain([std::env::temp_dir().to_string_lossy().into_owned()]),
@@ -324,7 +333,7 @@ impl Config {
         let secrets_env: BTreeMap<String, String> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
-        let user = std::env::var("USER").ok();
+        let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok();
         let logname = std::env::var("LOGNAME").ok();
         let author = std::env::var("UMX_AUTHOR")
             .ok()
@@ -339,7 +348,11 @@ impl Config {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         };
-        let service_dir = if cfg!(target_os = "macos") {
+        let default_home = absolute(home_var).map(|h| h.join(".umx"));
+        let service_dir = if cfg!(windows) {
+            // The UMX_HOME the login service runs (a Run key cannot set one).
+            default_home.clone()
+        } else if cfg!(target_os = "macos") {
             absolute("HOME").map(|h| h.join("Library/LaunchAgents"))
         } else {
             absolute("XDG_CONFIG_HOME")
@@ -347,11 +360,17 @@ impl Config {
                 .map(|c| c.join("systemd/user"))
         };
         let models_dir = absolute("XDG_CACHE_HOME")
-            .or_else(|| absolute("HOME").map(|h| h.join(".cache")))
+            .or_else(|| {
+                if cfg!(windows) {
+                    absolute("LOCALAPPDATA")
+                } else {
+                    absolute("HOME").map(|h| h.join(".cache"))
+                }
+            })
             .map(|c| c.join("umx").join("models"))
             .unwrap_or_else(|| home.join("models"));
         let flowspace3_dir = absolute("FS3_CONFIG_DIR")
-            .or_else(|| absolute("HOME").map(|h| h.join(".config").join("flowspace3")))
+            .or_else(|| absolute(home_var).map(|h| h.join(".config").join("flowspace3")))
             .unwrap_or_else(|| home.join("flowspace3"));
         let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
         let color = if set("NO_COLOR") || std::env::var_os("TERM").is_some_and(|t| t == "dumb") {
@@ -377,8 +396,8 @@ impl Config {
         let tool = std::env::var("UMX_SERVICE_TOOL")
             .ok()
             .filter(|t| !t.trim().is_empty());
-        let default_home = absolute("HOME").map(|h| h.join(".umx"));
         let service_sandbox = tool.is_some() && default_home.as_ref() != Some(&home);
+        let service_child = cfg!(windows) && set("UMX_SERVICE_CHILD");
         let fallback_dir = home.join("service");
         Config {
             author,
@@ -389,12 +408,17 @@ impl Config {
             settings,
             started: startup.resolved,
             config_closed: startup.closed,
-            service_dir: service_dir.unwrap_or(fallback_dir),
+            service_dir: if cfg!(windows) && service_sandbox {
+                home.clone()
+            } else {
+                service_dir.unwrap_or(fallback_dir)
+            },
             models_dir,
-            skill_dir: absolute("HOME").map(|h| h.join(".agents").join("skills").join("umx")),
+            skill_dir: absolute(home_var).map(|h| h.join(".agents").join("skills").join("umx")),
             flowspace3_dir,
             service_tool: tool.unwrap_or_else(|| default_service_tool().to_owned()),
             service_sandbox,
+            service_child,
             doctor_source_budget: std::env::var("UMX_DOCTOR_SOURCE_BUDGET")
                 .ok()
                 .and_then(|b| b.trim().parse().ok())
@@ -623,6 +647,12 @@ fn service_manager(mode: Mode, config: &Config) -> Result<Arc<dyn ServiceManager
         Mode::Real if cfg!(target_os = "linux") => Ok(Arc::new(
             Systemd::new(dir, tool, unit).with_timeout(config.client_budgets.service_tool),
         )),
+        #[cfg(windows)]
+        Mode::Real => Ok(Arc::new(umx_adapter_system::service::RunKey::new(
+            dir,
+            config.service_sandbox,
+        ))),
+        #[cfg(not(windows))]
         Mode::Real => Err("umx runs as a service only on macOS (launchd) and Linux (systemd)"),
         #[cfg(feature = "stub")]
         Mode::Stub => Ok(Arc::new(umx_fakes::FakeServiceManager::new())),
@@ -677,8 +707,19 @@ pub fn ui_host_opening_with(
                     },
                     None => Opener::None("no xdg-open on PATH"),
                 }
+            } else if cfg!(windows) {
+                // By absolute path, never a PATH lookup; Windows lives in C:\Windows on every supported install.
+                let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
+                if explorer.is_file() {
+                    Opener::RedirectPage {
+                        program: explorer,
+                        dir: config.run_dir.clone(),
+                    }
+                } else {
+                    Opener::None(r"C:\Windows\explorer.exe is missing")
+                }
             } else {
-                Opener::None("umx opens a browser only on macOS and Linux")
+                Opener::None("umx opens a browser only on macOS, Linux and Windows")
             };
             Arc::new(
                 SystemUiHost::new(opener, SystemUiHost::default_kill(), config.uid)
@@ -981,9 +1022,30 @@ impl Embedders {
 /// The first `program` in `dirs` that is an executable file, so `az` runs by absolute path and the path can be
 /// reported. Only stats files.
 fn which(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    dirs.iter().map(|d| d.join(program)).find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    dirs.iter()
+        .flat_map(|d| executable_names(program).map(move |n| d.join(n)))
+        .find(|p| is_executable(p))
+}
+
+/// The file names `program` may have: itself, or on Windows itself with `.exe`, `.cmd` or `.bat` (`az` is
+/// `az.cmd` there).
+pub(crate) fn executable_names(program: &str) -> impl Iterator<Item = String> + '_ {
+    let windows: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat"]
+    } else {
+        &[""]
+    };
+    windows.iter().map(move |ext| format!("{program}{ext}"))
+}
+
+/// A file this user may run: an executable bit on Unix; any file on Windows, whose name chose it.
+pub(crate) fn is_executable(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        #[cfg(unix)]
+        let runnable = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0;
+        #[cfg(windows)]
+        let runnable = true;
+        m.is_file() && runnable
     })
 }
 

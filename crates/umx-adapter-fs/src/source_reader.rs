@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use umx_core::ports::{GraphDir, SourceError, SourceReader};
 use umx_core::source_hash::{Digester, SOURCE_MAX_BYTES, SourceDigest, Transcript};
@@ -116,11 +115,10 @@ impl SourceReader for FsSourceReader {
         if limit.is_none() && meta.len() > SOURCE_MAX_BYTES {
             return Err(SourceError::TooLarge);
         }
-        let mut f = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(&file)
-            .map_err(|e| missing(&e, "open file"))?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        crate::os::no_follow(&mut options, false);
+        let mut f = options.open(&file).map_err(|e| missing(&e, "open file"))?;
         let opened = f.metadata().map_err(|e| io("stat file", &e))?;
         if !opened.is_file() {
             return Err(SourceError::NotFile);
@@ -158,7 +156,12 @@ impl SourceReader for FsSourceReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    /// Windows: folder links (every target here is a folder or missing) need Developer Mode or admin, as on the CI
+    /// runners.
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Temp(PathBuf);
