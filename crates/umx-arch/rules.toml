@@ -276,6 +276,7 @@ llamacpp = "umx-adapter-llamacpp"
 hf = "umx-adapter-model-fetch"
 launchd = "umx-adapter-system"
 systemd = "umx-adapter-system"
+run-key = "umx-adapter-system"
 pij = "umx-adapter-system"
 env = "umx-adapter-system"
 
@@ -408,13 +409,14 @@ real = "hf.model-fetcher"
 state = "active"
 
 # The daemon as a per-user service (req-86). `real` is keyed by OS (std::env::consts::OS): compose wires launchd on
-# macOS, systemd on Linux and none elsewhere (n-13), and r-fake-per-port runs every entry's contract.
+# macOS, systemd on Linux, the HKCU Run key on Windows and none elsewhere, and r-fake-per-port runs every entry's
+# contract.
 [[port]]
 id = "service-manager"
 module = "service_manager"
 trait = "ServiceManager"
 stub = "fake.service-manager"
-real = { macos = "launchd.service-manager", linux = "systemd.service-manager" }
+real = { macos = "launchd.service-manager", linux = "systemd.service-manager", windows = "run-key.service-manager" }
 state = "active"
 
 # `umx ui` (req-104, ws009 s2): runs the graph view's server (node, its own process group, the token on stdin) and
