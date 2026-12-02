@@ -197,7 +197,7 @@ pub fn start(
     let daemon = Arc::new(daemon);
     let mut started = Envelope::ok(
         "daemon start",
-        json!({ "pid": std::process::id(), "socket": daemon.socket, "version": daemon.build }),
+        json!({ "pid": std::process::id(), "socket": umx_conn::endpoint(Path::new(&daemon.socket)), "version": daemon.build }),
     );
     if let Some(closed) = &daemon.config_closed {
         started = started.warn(verbs::issue(
@@ -446,7 +446,7 @@ fn bind(config: &Config) -> Result<Listener, Issue> {
     let socket = &config.socket;
     let unavailable = |cause: Fill| {
         Issue::fill(Code::SocketUnavailable, &[("cause", cause)])
-            .with_subject(socket.display().to_string())
+            .with_subject(umx_conn::endpoint(socket))
     };
     owner_only_dir(&config.run_dir, config.uid).map_err(|cause| unavailable(Fill::word(cause)))?;
     let give_up = Instant::now() + NAME_FREE_WAIT;
@@ -457,7 +457,7 @@ fn bind(config: &Config) -> Result<Listener, Issue> {
                 if let Ok(stream) = Stream::connect(socket) {
                     let pid = running_pid(stream).map_or(Fill::word("unknown"), Fill::count);
                     return Err(Issue::fill(Code::DaemonAlreadyRunning, &[("pid", pid)])
-                        .with_subject(socket.display().to_string()));
+                        .with_subject(umx_conn::endpoint(socket)));
                 }
                 if Instant::now() >= give_up {
                     return Err(unavailable(Fill::os_error(&e)));
@@ -2871,7 +2871,7 @@ impl Daemon {
             "writer": if writer_ok { "ok" } else { "failed" },
             "pid": std::process::id(),
             "version": self.build,
-            "socket": self.socket,
+            "socket": umx_conn::endpoint(Path::new(&self.socket)),
             "uptime_s": self.started.elapsed().as_secs(),
             "started_ms": self.started_ms,
             "mode": self.mode,

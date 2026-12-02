@@ -602,7 +602,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn call_with(socket: &Path, request: &Request, limits: ReplyLimits) -> Result<Envelope, Issue> {
     let not_running =
-        || Issue::new(Code::DaemonNotRunning).with_subject(socket.display().to_string());
+        || Issue::new(Code::DaemonNotRunning).with_subject(umx_conn::endpoint(socket));
     // std has no connect timeout for a Unix socket, and a connect can block on a full backlog (Linux) or every pipe
     // instance being busy (Windows).
     let (tx, rx) = std::sync::mpsc::channel();
@@ -715,7 +715,7 @@ pub fn status(socket: &Path, build: &Build) -> Envelope {
         Ok(reply) => reply,
         Err(issue) if issue.code() == Code::DaemonNotRunning.spec().code => Envelope::ok(
             "daemon status",
-            json!({ "running": false, "socket": socket.display().to_string() }),
+            json!({ "running": false, "socket": umx_conn::endpoint(socket) }),
         ),
         Err(issue) => Envelope::fail("daemon status", issue),
     }
