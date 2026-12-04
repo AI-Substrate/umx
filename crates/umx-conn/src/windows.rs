@@ -28,15 +28,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeInfo, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
 };
 
-/// The most bytes one chunk carries.
-const CHUNK: usize = 64 * 1024;
+/// The most bytes one chunk carries; less on a pipe whose buffer is smaller ([`Pipe::chunk`]).
+const CHUNK: usize = 64 * 1024 - 4;
 /// Each pipe instance's buffers, each way.
 const BUFFER: u32 = 64 * 1024;
 /// How long a connect keeps trying while every pipe instance is busy.
@@ -303,6 +304,8 @@ impl Drop for Instance {
 
 pub(crate) struct Listener {
     name: Vec<u16>,
+    /// Each instance's buffer, each way: [`BUFFER`], or smaller in a test.
+    buffer: u32,
     descriptor: Descriptor,
     next: Mutex<Option<Instance>>,
     nonblocking: AtomicBool,
@@ -314,8 +317,13 @@ impl Listener {
     }
 
     fn bind_name(name: &str) -> io::Result<Listener> {
+        Listener::bind_sized(name, BUFFER)
+    }
+
+    fn bind_sized(name: &str, buffer: u32) -> io::Result<Listener> {
         let listener = Listener {
             name: wide(name),
+            buffer,
             descriptor: Descriptor::owner_only()?,
             next: Mutex::new(None),
             nonblocking: AtomicBool::new(false),
@@ -356,8 +364,8 @@ impl Listener {
                 open,
                 mode,
                 PIPE_UNLIMITED_INSTANCES,
-                BUFFER,
-                BUFFER,
+                self.buffer,
+                self.buffer,
                 0,
                 &sa,
             )
@@ -465,6 +473,11 @@ struct Writing {
 
 struct Pipe {
     handle: Handle,
+    /// The most payload one write sends: with its 4-byte header, never more than the pipe's buffer. A pipe write
+    /// bigger than the buffer waits while the reader drains it, and a timeout then cancels it part way with none of
+    /// it reported (Windows CI, review of PR 101): the caller sends it again and the reader gets bytes twice. One
+    /// that fits is either taken whole or cancelled before the reader sees any of it.
+    chunk: usize,
     reading: Mutex<Reading>,
     writing: Mutex<Writing>,
     read_timeout: Mutex<Option<Duration>>,
@@ -553,8 +566,16 @@ fn timeout(wait: Option<Duration>) -> io::Result<Option<Duration>> {
 
 impl Stream {
     fn from_handle(handle: Handle) -> Stream {
+        let (mut out, mut into) = (0u32, 0u32);
+        // SAFETY: an open pipe handle; two u32s to fill, the other outputs not asked for.
+        let known =
+            unsafe { GetNamedPipeInfo(handle.0, null_mut(), &mut out, &mut into, null_mut()) } != 0;
+        // Zero (or unknown) is a buffer that grows as needed, so any write fits.
+        let buffer = Some(out.min(into)).filter(|b| known && *b > 0);
+        let chunk = buffer.map_or(CHUNK, |b| (b as usize).saturating_sub(4).clamp(1, CHUNK));
         Stream(Arc::new(Pipe {
             handle,
+            chunk,
             reading: Mutex::default(),
             writing: Mutex::default(),
             read_timeout: Mutex::new(None),
@@ -700,7 +721,7 @@ impl Write for &Stream {
         }
         // A new chunk goes out with its header in one write; an open one takes the next bytes it owes.
         let (out, head): (std::borrow::Cow<'_, [u8]>, usize) = if w.open == 0 {
-            let n = buf.len().min(CHUNK);
+            let n = buf.len().min(pipe.chunk);
             let mut framed = Vec::with_capacity(4 + n);
             framed.extend_from_slice(&(n as u32).to_le_bytes());
             framed.extend_from_slice(&buf[..n]);
@@ -746,5 +767,56 @@ impl Write for &Stream {
         let mut w = lock(&pipe.writing);
         let by = deadline(&pipe.write_timeout);
         pipe.drain(&mut w, by).1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review (PR 101): a reply of many chunks, written as the daemon's write_reply does (each write at most 250 ms,
+    /// the whole by a long deadline), to a reader that stalls and then reads slowly, arrives whole, in order and in
+    /// time once shut and dropped. The pipe's buffer is small, so a write bigger than it would wait while the reader
+    /// drains it and be cancelled part way at each slice, sent again and never finish.
+    #[test]
+    fn a_big_reply_to_a_slow_reader_on_a_small_pipe_arrives_whole() {
+        let name = format!(r"\\.\pipe\umx-test-small-{}", std::process::id());
+        let listener = Listener::bind_sized(&name, 4096).unwrap();
+        let client = Stream::connect_name(&name).unwrap();
+        let server = listener.accept().unwrap();
+        let reply: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let sent = reply.clone();
+        let writer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut at = 0;
+            while at < sent.len() {
+                assert!(Instant::now() < deadline, "not all written by the deadline");
+                server
+                    .set_write_timeout(Some(Duration::from_millis(250)))
+                    .unwrap();
+                match (&server).write(&sent[at..]) {
+                    Ok(0) => panic!("write zero"),
+                    Ok(n) => at += n,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                    Err(e) => panic!("{e:?}"),
+                }
+            }
+            let _ = server.shutdown(Shutdown::Both);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // About 80 KiB/s: slower than the writer, so writes wait on the reader and time out.
+        let mut got = Vec::new();
+        let mut piece = [0u8; 4096];
+        loop {
+            let n = (&client).read(&mut piece).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&piece[..n]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        writer.join().unwrap();
+        assert_eq!(got.len(), reply.len(), "the reply lost or repeated bytes");
+        assert!(got == reply, "the reply's bytes changed");
     }
 }
