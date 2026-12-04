@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.5](https://github.com/AI-Substrate/umx/compare/v0.6.4...v0.6.5) (2026-12-04)
+
+
+### Bug Fixes
+
+* a daemon umx starts on Windows inherits only its own three handles, so a caller capturing the output is not held open ([#103](https://github.com/AI-Substrate/umx/issues/103)) ([d4c1a3f](https://github.com/AI-Substrate/umx/commit/d4c1a3f0e51a373c868f1d5d6f6f26a280b17484))
+* Windows pipe writes never exceed the pipe buffer, with a test that catches the partial-write bug ([#102](https://github.com/AI-Substrate/umx/issues/102)) ([c29dbea](https://github.com/AI-Substrate/umx/commit/c29dbeae9b2e39cb8caec69f4d24396c5ad74a3c))
+
 ## [0.6.4](https://github.com/AI-Substrate/umx/compare/v0.6.3...v0.6.4) (2026-12-02)
 
 
