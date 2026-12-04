@@ -672,7 +672,7 @@ impl UiHost for SystemUiHost {
         #[cfg(unix)]
         let spawned = spawn_retrying(&mut command);
         #[cfg(windows)]
-        let spawned = crate::sys::spawn_detached(&mut command);
+        let spawned = crate::sys::spawn_detached(&command, None);
         let mut child = spawned.map_err(|e| match e.kind() {
             ErrorKind::NotFound => UiError::Start(format!("{exe} not found")),
             k => UiError::Start(format!("{exe} could not start ({k:?})")),
