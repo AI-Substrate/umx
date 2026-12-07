@@ -90,9 +90,9 @@ Startup prints only the file's location, never the password, so normal startup o
 The explicit password command is sensitive output: do not copy it into logs or agent transcripts.
 
 A browser signs in once. Signing in sets an HttpOnly, SameSite=Lax, Path=/ session cookie with a random value and
-a Max-Age of 30 days. The view keeps only a SHA-256 hash of it, with its expiry, in `$UMX_HOME/ui-lan-sessions`
+a Max-Age of 180 days. The view keeps only a SHA-256 hash of it, with its expiry, in `$UMX_HOME/ui-lan-sessions`
 (owner-only 0600, checked like the password file; one that is not is ignored). So the session survives view and
-daemon restarts and browser restarts, until it expires after 30 days or `umx ui lan-password --rotate` ends it:
+daemon restarts and browser restarts, until it expires after 180 days or `umx ui lan-password --rotate` ends it:
 sessions are tied to the password file, so a new password file ends every session from before it. A session is
 bound to the address it was made on and cannot be reused on another one; a view restarted on another port of the
 same address keeps it. Five failed attempts per client IP per minute cause a 429 with Retry-After. Agent focus,

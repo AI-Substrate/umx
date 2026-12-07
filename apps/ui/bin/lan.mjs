@@ -9,7 +9,7 @@ const COOKIE = "umx-lan";
 const PASSWORD = "ui-lan-password";
 const SESSIONS = "ui-lan-sessions";
 /** Seconds a LAN session lasts, in the cookie's Max-Age and the stored expiry. */
-export const LIFETIME = 30 * 24 * 60 * 60;
+export const LIFETIME = 180 * 24 * 60 * 60;
 const WINDOW = 60_000;
 const MAX_CLIENTS = 4096;
 const MAX_FILE = 1 << 20;
