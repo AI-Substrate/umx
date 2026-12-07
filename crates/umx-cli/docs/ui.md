@@ -251,7 +251,9 @@ by hand). Repositories start open and levels closed, except a level holding a gr
 open or close it. Graphs in no repository sit under "Not in a repo". Typing filters every graph by its name, its
 repository or its levels, and opens each branch that holds a match. Resting the pointer on a graph shows its folder,
 and on a repository its top folder. Clicking a graph there checks or unchecks it; "only" selects that
-graph alone; "Select all loaded" selects every loaded graph that is not secured, and a saved scope (`umx scope list`)
+graph alone. Under the filter box a Selected strip shows each checked graph as a chip, in the order picked, with its
+levels: the X (or Backspace on a chip) unchecks it even inside a closed branch, and clicking the chip opens the branches
+above that graph and scrolls to it. A closed branch says how many of its graphs are selected ("North 6 · 2 selected"); "Select all loaded" selects every loaded graph that is not secured, and a saved scope (`umx scope list`)
 selects its members. Nothing opens until "Open N graphs"; opening none clears the canvas. Neither opens a secured graph: they count the
 secured graphs they left out ("1 secured graph left out") and never name them. A secured graph opens when the person
 clicks it, when a launch link names it, or while the person's "include secured graphs" switch is on. That switch is

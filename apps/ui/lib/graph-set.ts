@@ -109,6 +109,49 @@ export function graphTree<G extends GraphSummary>(graphs: readonly G[]): Branch<
   return [...repos.filter((r) => r.key !== "r:").sort(byName), ...repos.filter((r) => r.key === "r:")];
 }
 
+/** How many graphs under `b` are in `selected`: only rows that open count (another folder's row with the same alias
+ * is not the selected one). */
+export function selectedIn(b: Branch<Pick<GraphSummary, "alias" | "openable">>, selected: readonly string[]): number {
+  return b.graphs.filter((g) => g.openable && selected.includes(g.alias)).length + b.children.reduce((n, c) => n + selectedIn(c, selected), 0);
+}
+
+/** The branches from the repository down to the one holding `alias`'s openable row, outermost first; null when no
+ * branch holds it. */
+export function branchPath<B extends Branch<Pick<GraphSummary, "alias" | "openable">>>(tree: readonly B[], alias: string): B[] | null {
+  for (const b of tree) {
+    if (b.graphs.some((g) => g.openable && g.alias === alias)) return [b];
+    const below = branchPath(b.children as B[], alias);
+    if (below) return [b, ...below];
+  }
+  return null;
+}
+
+/** `flipped` with every branch in `path` open once there is no search (a chip's "show it in the list"). */
+export function revealed(flipped: ReadonlySet<string>, path: readonly Branch<Pick<GraphSummary, "alias">>[], canvas: readonly string[]): ReadonlySet<string> {
+  const next = new Set(flipped);
+  for (const b of path) if (!branchOpen(b, { query: "", canvas, flipped: next }) && !next.delete(b.key)) next.add(b.key);
+  return next;
+}
+
+/** One selected graph as the dialog's "Selected" strip shows it: its alias, its levels (or its repository when it has
+ * none) and, for the hover title, the repository, levels and folder. */
+export type Chip = { alias: string; place: string; title: string; secured: boolean };
+
+/** The draft's graphs as chips, in the order they were picked. */
+export function selectedChips(draft: readonly string[], graphs: readonly GraphSummary[]): Chip[] {
+  return draft.map((alias) => {
+    const g = graphs.find((x) => x.openable && x.alias === alias) ?? graphs.find((x) => x.alias === alias);
+    const group = g?.group ?? [];
+    const where = [g?.repo ?? NO_REPO, ...group].join(" › ");
+    return {
+      alias,
+      place: group.length > 0 ? group.join(" › ") : (g?.repo ?? ""),
+      title: [g ? where : null, g?.path ?? null].filter(Boolean).join("\n"),
+      secured: g?.secured ?? false,
+    };
+  });
+}
+
 /** A draft selection with `alias` added (at the end) or taken out. Unlike `toggled` it may become empty: an empty
  * draft clears the canvas. Never past MAX_OPEN. */
 export function draftToggled(draft: readonly string[], alias: string): string[] {

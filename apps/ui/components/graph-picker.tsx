@@ -10,7 +10,22 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { type Theme } from "@/lib/graph/colors";
 import { graphColor } from "@/lib/graph/graph-colors";
-import { type Branch, branchOpen, draftToggled, flipBranch, graphTree, type LeftOut, matchGraphs, scopeGraphs, selectMatching } from "@/lib/graph-set";
+import {
+  type Branch,
+  branchOpen,
+  branchPath,
+  type Chip,
+  draftToggled,
+  flipBranch,
+  graphTree,
+  type LeftOut,
+  matchGraphs,
+  revealed,
+  scopeGraphs,
+  selectedChips,
+  selectedIn,
+  selectMatching,
+} from "@/lib/graph-set";
 import { MAX_OPEN } from "@/lib/graph/keys";
 import type { GraphSummary, ScopeSummary } from "@/lib/types";
 import { cn, number } from "@/lib/utils";
@@ -140,11 +155,16 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
   const ref = useRef<HTMLDialogElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<string[]>(() => [...p.open]);
   const [note, setNote] = useState<string | null>(null);
   // Branches the person opened or closed, against the default (lib/graph-set branchOpen).
   const [flipped, setFlipped] = useState<ReadonlySet<string>>(() => new Set());
+  // The graph a chip asked to show in the tree; its row is scrolled to, focused and ringed for a moment.
+  const [shown, setShown] = useState<{ alias: string } | null>(null);
+  // After a chip is removed, the chip that takes focus ("" for the filter box).
+  const focusAfter = useRef<string | null>(null);
 
   useEffect(() => {
     const d = ref.current;
@@ -154,6 +174,8 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
 
   const matching = useMemo(() => matchGraphs(p.graphs, query), [p.graphs, query]);
   const tree = useMemo(() => graphTree(matching), [matching]);
+  const fullTree = useMemo(() => graphTree(p.graphs), [p.graphs]);
+  const chips = useMemo(() => selectedChips(draft, p.graphs), [draft, p.graphs]);
   const isOpen = (b: Branch<GraphSummary>) => branchOpen(b, { query, canvas: p.open, flipped });
   const flip = (key: string) => setFlipped((f) => flipBranch(f, key, query));
   const openable = matching.filter((g) => g.openable);
@@ -169,6 +191,35 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
     setNote(null);
     setDraft((d) => draftToggled(d, alias));
   };
+  const remove = (alias: string) => {
+    const at = draft.indexOf(alias);
+    focusAfter.current = draft[at + 1] ?? draft[at - 1] ?? "";
+    setNote(null);
+    setDraft((d) => d.filter((a) => a !== alias));
+  };
+  // A chip's label: open the branches that hold its graph (clearing a filter that hides it) and bring its row into view.
+  const reveal = (alias: string) => {
+    const path = branchPath(fullTree, alias);
+    if (!path) return;
+    if (!matching.some((g) => g.openable && g.alias === alias)) setQuery("");
+    setFlipped((f) => revealed(f, path, p.open));
+    setShown({ alias });
+  };
+  useEffect(() => {
+    if (!shown) return;
+    const row = [...(listRef.current?.querySelectorAll<HTMLElement>("[data-row]") ?? [])].find((r) => r.dataset.alias === shown.alias);
+    row?.scrollIntoView({ block: "nearest" });
+    row?.focus({ preventScroll: true });
+    const t = setTimeout(() => setShown(null), 1500);
+    return () => clearTimeout(t);
+  }, [shown]);
+  useEffect(() => {
+    const want = focusAfter.current;
+    if (want === null) return;
+    focusAfter.current = null;
+    const chip = [...(stripRef.current?.querySelectorAll<HTMLElement>("[data-chip]") ?? [])].find((c) => c.dataset.chip === want);
+    (chip ?? searchRef.current)?.focus();
+  }, [draft]);
   const rows = () => [...(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-row]") ?? [])];
   const move = (from: HTMLElement | null, by: number) => {
     const all = rows();
@@ -252,6 +303,9 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
             {query ? `${matching.length} of ${p.graphs.length}` : ""}
           </span>
         </div>
+        <div ref={stripRef}>
+          <SelectedChips chips={chips} onRemove={remove} onReveal={reveal} />
+        </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <Button variant="secondary" size="sm" onClick={selectAll} disabled={!matching.some((g) => g.state === "loaded" && g.openable) || full} data-testid="select-matching">
             <Check aria-hidden /> {query ? "Select loaded matches" : "Select all loaded"}
@@ -279,7 +333,10 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
               branch={b}
               isOpen={isOpen}
               onFlip={flip}
-              list={(graphs) => <GraphList graphs={graphs} open={draft} onToggle={toggle} onPick={(a) => (setDraft([a]), setNote(null))} query={query} canvas={p.open} theme={p.theme} />}
+              selected={draft}
+              list={(graphs) => (
+                <GraphList graphs={graphs} open={draft} onToggle={toggle} onPick={(a) => (setDraft([a]), setNote(null))} query={query} canvas={p.open} theme={p.theme} ringed={shown?.alias} />
+              )}
             />
           ))
         )}
@@ -319,6 +376,60 @@ function GraphDialog(p: GraphPickerProps & { graphs: GraphSummary[]; onClosed: (
 }
 
 /**
+ * The draft's graphs as chips, in the order they were picked: a second place for the same selection, so a graph checked
+ * inside a branch that was closed again can still be found. The label shows the graph in the tree; the X, or Backspace
+ * or Delete on a chip, unchecks it. Two rows tall whatever it holds, scrolling past that, so the tree never moves.
+ */
+export function SelectedChips({ chips, onRemove, onReveal }: { chips: readonly Chip[]; onRemove: (alias: string) => void; onReveal: (alias: string) => void }) {
+  const onKey = (alias: string) => (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "Backspace" || e.key === "Delete") {
+      e.preventDefault();
+      onRemove(alias);
+    }
+  };
+  return (
+    <div className="h-[3.75rem] overflow-y-auto" data-testid="selected-strip">
+      {chips.length === 0 ? (
+        <p className="py-1 text-xs text-muted-foreground" data-testid="selected-none">
+          No graphs selected
+        </p>
+      ) : (
+        <ul className="flex flex-wrap gap-1.5 py-0.5" aria-label="Selected graphs">
+          {chips.map((c) => (
+            <li key={c.alias} className="flex h-6 max-w-full min-w-0 items-center rounded-full border bg-muted/60 text-xs" data-testid="selected-chip">
+              <button
+                type="button"
+                onClick={() => onReveal(c.alias)}
+                onKeyDown={onKey(c.alias)}
+                className="flex h-full min-w-0 items-center gap-1.5 rounded-full pr-1 pl-2.5 outline-none hover:bg-muted focus-visible:ring-[3px] focus-visible:ring-ring/40"
+                title={[c.title, "Click to show it in the list · Backspace removes it"].filter(Boolean).join("\n")}
+                data-chip={c.alias}
+                data-testid="chip-show"
+              >
+                {c.secured ? <Lock className="size-3 shrink-0 text-muted-foreground" aria-label="secured" /> : null}
+                <span className="truncate font-medium">{c.alias}</span>
+                {c.place ? <span className="truncate text-[10px] text-muted-foreground">{c.place}</span> : null}
+              </button>
+              <button
+                type="button"
+                onClick={() => onRemove(c.alias)}
+                onKeyDown={onKey(c.alias)}
+                className="mr-0.5 grid size-5 shrink-0 place-items-center rounded-full text-muted-foreground outline-none hover:bg-background hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/40"
+                aria-label={`Remove ${c.alias}`}
+                title={`Remove ${c.alias}`}
+                data-testid="chip-remove"
+              >
+                <X className="size-3" aria-hidden />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/**
  * One branch of the picker's tree (a repository, or a level below it): a header that opens or closes it, with how many
  * graphs it holds, then its own graphs and its branches. The repository's folder is the header's hover title.
  */
@@ -327,13 +438,17 @@ export function TreeBranch({
   isOpen,
   onFlip,
   list,
+  selected = [],
 }: {
   branch: Branch<GraphSummary>;
   isOpen: (b: Branch<GraphSummary>) => boolean;
   onFlip: (key: string) => void;
   list: (graphs: GraphSummary[]) => ReactNode;
+  /** The selected graphs: a closed branch says how many it holds. */
+  selected?: readonly string[];
 }) {
   const open = isOpen(b);
+  const picked = open ? 0 : selectedIn(b, selected);
   const root = b.depth === 0 ? (b.graphs[0] ?? first(b))?.repoRoot : null;
   return (
     <section className={cn(b.depth === 0 ? "mb-2 last:mb-0" : "ml-3 border-l pl-2")} data-branch={b.key} data-depth={b.depth} data-open={open || undefined}>
@@ -350,12 +465,17 @@ export function TreeBranch({
         <span className="text-[11px] text-muted-foreground tabular-nums" data-testid="branch-count">
           {b.count}
         </span>
+        {picked > 0 ? (
+          <span className="text-[11px] text-primary tabular-nums" data-testid="branch-selected">
+            · {picked} selected
+          </span>
+        ) : null}
       </button>
       {open ? (
         <div className="space-y-0.5">
           {b.graphs.length > 0 ? list(b.graphs) : null}
           {b.children.map((c) => (
-            <TreeBranch key={c.key} branch={c} isOpen={isOpen} onFlip={onFlip} list={list} />
+            <TreeBranch key={c.key} branch={c} isOpen={isOpen} onFlip={onFlip} list={list} selected={selected} />
           ))}
         </div>
       ) : null}
@@ -450,6 +570,7 @@ export function GraphList({
   query = "",
   canvas = [],
   theme,
+  ringed,
 }: {
   graphs: GraphSummary[];
   open: readonly string[];
@@ -459,6 +580,8 @@ export function GraphList({
   /** The graphs on the canvas now, for their colour dots. */
   canvas?: readonly string[];
   theme?: Theme;
+  /** The graph a chip just showed in the tree, ringed for a moment. */
+  ringed?: string;
 }) {
   const full = open.length >= MAX_OPEN;
   return (
@@ -480,13 +603,16 @@ export function GraphList({
         return (
           <li key={`${g.id}:${g.alias}:${i}`} data-state={g.state} data-folder={g.folder} data-openable={g.openable} data-open={isOpen || undefined}>
             {g.openable ? (
-              <div className={cn("group flex items-center gap-1 rounded-md", isOpen ? "bg-accent text-accent-foreground" : "hover:bg-muted")}>
+              <div
+                className={cn("group flex items-center gap-1 rounded-md", isOpen ? "bg-accent text-accent-foreground" : "hover:bg-muted", ringed === g.alias && "ring-2 ring-primary/60")}
+              >
                 <button
                   type="button"
                   role="checkbox"
                   aria-checked={isOpen}
                   aria-disabled={blocked || undefined}
                   data-row=""
+                  data-alias={g.alias}
                   onClick={() => (onToggle && !blocked ? onToggle(g.alias) : !onToggle ? onPick(g.alias) : undefined)}
                   className={cn(
                     "flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40",
