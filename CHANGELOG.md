@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.5](https://github.com/AI-Substrate/umx/compare/v0.6.4...v0.6.5) (2026-12-07)
+
+
+### Features
+
+* a LAN view sign-in lasts 180 days, not 30 ([#105](https://github.com/AI-Substrate/umx/issues/105)) ([5c7a0c2](https://github.com/AI-Substrate/umx/commit/5c7a0c287018af799f6c050a93850954e4d30c95))
+* **ui:** show the picked graphs as removable chips in Choose graphs ([#106](https://github.com/AI-Substrate/umx/issues/106)) ([a6d9e39](https://github.com/AI-Substrate/umx/commit/a6d9e39a834548ba84a47f551fede5f707f546ec))
+
+
+### Bug Fixes
+
+* a daemon umx starts on Windows inherits only its own three handles, so a caller capturing the output is not held open ([#103](https://github.com/AI-Substrate/umx/issues/103)) ([d4c1a3f](https://github.com/AI-Substrate/umx/commit/d4c1a3f0e51a373c868f1d5d6f6f26a280b17484))
+* Windows pipe writes never exceed the pipe buffer, with a test that catches the partial-write bug ([#102](https://github.com/AI-Substrate/umx/issues/102)) ([c29dbea](https://github.com/AI-Substrate/umx/commit/c29dbeae9b2e39cb8caec69f4d24396c5ad74a3c))
+
+
+### Documentation
+
+* ui.md picker section, usage note 239, cited in the multi-graph route. ([a6d9e39](https://github.com/AI-Substrate/umx/commit/a6d9e39a834548ba84a47f551fede5f707f546ec))
+
 ## [0.6.4](https://github.com/AI-Substrate/umx/compare/v0.6.3...v0.6.4) (2026-12-02)
 
 
