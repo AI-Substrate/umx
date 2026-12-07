@@ -10,7 +10,7 @@ supersedes: 228
 ## Do
 Use `umx ui --lan --port 4748` only when the user asks to share the view on a trusted LAN.
 Have the owner run `umx ui lan-password` privately and give the password to intended viewers.
-Expect each browser to sign in once: its session lasts 30 days, across view, daemon and browser restarts.
+Expect each browser to sign in once: its session lasts 180 days, across view, daemon and browser restarts.
 Use `umx ui lan-password --rotate` to change the password and end every LAN session; no restart is needed.
 Read `umx docs get ui` for the HTTP risk and access boundary.
 

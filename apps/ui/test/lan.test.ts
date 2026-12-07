@@ -72,7 +72,7 @@ describe("LAN admission", () => {
     }
     const signed = await visit(gate, login(password));
     expect(signed.status).toBe(303);
-    expect(signed.headers["set-cookie"]).toMatch(/^umx-lan=[a-f0-9]{64}; Max-Age=2592000; HttpOnly; SameSite=Lax; Path=\/$/);
+    expect(signed.headers["set-cookie"]).toMatch(/^umx-lan=[a-f0-9]{64}; Max-Age=15552000; HttpOnly; SameSite=Lax; Path=\/$/);
     const cookie = signed.headers["set-cookie"].split(";")[0];
     expect((await visit(gate, { path: "/api/events", headers: { cookie } })).admitted).toBe(true);
     expect((await visit(gate, { headers: { cookie, host: "192.168.1.11:4321" } })).status).toBe(401);
