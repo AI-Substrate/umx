@@ -54,3 +54,7 @@ you unloaded on purpose still refuses `scope_graph_not_loaded`: run its `next`.
 row `repo_name` and `group`, and the view's Choose graphs shows that tree. To place a graph by hand set
 `ontology.group` (`"A"` or `"A/B"`) in its graph.json and load it again; `umx check` reports a bad one as
 `group_invalid`.
+
+**usage 239**: in the view's Choose graphs dialog the Selected strip under the filter shows each checked graph as a
+chip with its levels; its X (or Backspace) unchecks it even inside a closed branch, clicking it opens the branches
+above that graph and scrolls to it, and a closed branch counts its selected graphs ("North 6 · 2 selected").

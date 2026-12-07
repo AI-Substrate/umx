@@ -3,8 +3,25 @@
 // daemon's serializer (crates/umx-daemon/src/verbs.rs graph_index).
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { GraphList, Scopes, TreeBranch } from "@/components/graph-picker";
-import { allGraphs, branchOpen, draftToggled, flipBranch, graphTree, groupOf, matchGraphs, NO_REPO, scopeGraphs, selectMatching, toggled } from "@/lib/graph-set";
+import type { ReactElement } from "react";
+import { GraphList, Scopes, SelectedChips, TreeBranch } from "@/components/graph-picker";
+import {
+  allGraphs,
+  branchOpen,
+  branchPath,
+  draftToggled,
+  flipBranch,
+  graphTree,
+  groupOf,
+  matchGraphs,
+  NO_REPO,
+  revealed,
+  scopeGraphs,
+  selectedChips,
+  selectedIn,
+  selectMatching,
+  toggled,
+} from "@/lib/graph-set";
 import { MAX_OPEN } from "@/lib/graph/keys";
 import { firstGraphs } from "@/lib/launch";
 import { searchGraph, similarTo } from "@/lib/search";
@@ -373,5 +390,115 @@ describe("the picker as a tree of repositories and levels (graph groups)", () =>
     expect(item).toContain('aria-label="secured"');
     expect(item).not.toContain(" · ");
     expect(allGraphs(list).leftOut.secured).toBe(1);
+  });
+});
+
+describe("the picker's Selected strip: a second place for the same selection", () => {
+  const at = (alias: string, repo: string | null, group: string[], more: object = {}) =>
+    index(alias, `01GRAPH${alias.toUpperCase().padEnd(19, "Z").slice(0, 19)}`, "loaded", {
+      path: `/h/${repo ?? "loose"}/${group.join("/")}/${alias}`, repo: repo ? `/h/${repo}` : null, repo_name: repo, group, ...more,
+    });
+  const ROWS_S = [
+    at("north_a", "notes", ["FY27", "North"]),
+    at("north_b", "notes", ["FY27", "North"], { state: "idle" }),
+    at("south", "notes", ["FY27", "South"]),
+    at("top", "notes", []),
+    at("vault", "notes", ["FY27", "North"], { policy: "secured" }),
+    at("loose", null, []),
+    // Another folder's row with the same alias does not open, and is never the selected one.
+    index("south", "01GRAPHOTHERZZZZZZZZZZZZZZ", "idle", { folder: "missing", repo: "/h/notes", repo_name: "notes", group: ["FY26"] }),
+  ];
+  type Props = { children?: ReactElement<Props> | ReactElement<Props>[]; onClick?: () => void; onKeyDown?: (e: { key: string; preventDefault: () => void }) => void; "data-testid"?: string };
+  /** The strip's chips as the person meets them: each chip's label and X button, with their handlers. */
+  const strip = (draft: string[], graphs: Parameters<typeof selectedChips>[1], on: { remove?: (a: string) => void; reveal?: (a: string) => void } = {}) => {
+    const root = SelectedChips({ chips: selectedChips(draft, graphs), onRemove: on.remove ?? (() => {}), onReveal: on.reveal ?? (() => {}) }) as ReactElement<Props>;
+    const ul = root.props.children as ReactElement<Props>;
+    return (ul.props.children as ReactElement<Props>[]).map((li) => {
+      const [label, x] = li.props.children as ReactElement<Props>[];
+      return { label: label.props, x: x.props };
+    });
+  };
+  const key = (k: string) => ({ key: k, prevented: false, preventDefault() { this.prevented = true; } });
+  const draw = (b: ReturnType<typeof graphTree>[number], open: (b: ReturnType<typeof graphTree>[number]) => boolean, selected: string[]) =>
+    renderToStaticMarkup(<TreeBranch branch={b} isOpen={open} onFlip={() => {}} selected={selected} list={(g) => <GraphList graphs={g} open={selected} onPick={() => {}} onToggle={() => {}} />} />);
+
+  it("shows each selected graph as a chip in the order it was picked, with its levels and a hover path", async () => {
+    const list = await listGraphs(harness(ROWS_S).read);
+    // Checking in the tree adds a chip at the end; unchecking takes it out.
+    let draft = draftToggled(draftToggled(draftToggled([], "south"), "top"), "north_a");
+    expect(selectedChips(draft, list).map((c) => [c.alias, c.place])).toEqual([["south", "FY27 › South"], ["top", "notes"], ["north_a", "FY27 › North"]]);
+    expect(selectedChips(["south"], list)[0].title).toBe("notes › FY27 › South\n/h/notes/FY27/South/south");
+    expect(selectedChips(["loose", "vault"], list).map((c) => [c.place, c.title, c.secured])).toEqual([["", `${NO_REPO}\n/h/loose//loose`, false], ["FY27 › North", "notes › FY27 › North\n/h/notes/FY27/North/vault", true]]);
+    draft = draftToggled(draft, "top");
+    const html = renderToStaticMarkup(<SelectedChips chips={selectedChips(draft, list)} onRemove={() => {}} onReveal={() => {}} />);
+    expect(html).toContain('<ul class="flex flex-wrap gap-1.5 py-0.5" aria-label="Selected graphs">');
+    expect([...html.matchAll(/data-chip="([^"]+)"/g)].map((m) => m[1])).toEqual(["south", "north_a"]);
+    expect(html).toContain('aria-label="Remove south"');
+    expect(html).toContain('aria-label="Remove north_a"');
+    // The strip keeps its height with or without chips, so the tree below never moves.
+    const empty = renderToStaticMarkup(<SelectedChips chips={[]} onRemove={() => {}} onReveal={() => {}} />);
+    expect(empty).toContain("No graphs selected");
+    expect(empty).not.toContain("<ul");
+    expect(empty.match(/class="([^"]+)"/)![1]).toBe(html.match(/class="([^"]+)"/)![1]);
+  });
+
+  it("the X unchecks a graph whose branch is closed, and the closed branch counts what it holds", async () => {
+    const list = await listGraphs(harness(ROWS_S).read);
+    const fy27 = graphTree(list)[0].children.find((c) => c.label === "FY27")!;
+    let draft = ["north_a", "south", "north_b"];
+    const closed = () => false;
+    expect(selectedIn(fy27, draft)).toBe(3);
+    expect(draw(fy27, closed, draft)).toMatch(/data-testid="branch-count">4<\/span><span[^>]*data-testid="branch-selected">· 3 selected</);
+    // The other folder's "south" (FY26, does not open) is not counted.
+    expect(selectedIn(graphTree(list)[0].children.find((c) => c.label === "FY26")!, draft)).toBe(0);
+    strip(draft, list, { remove: (a) => (draft = draft.filter((x) => x !== a)) })[0].x.onClick!();
+    expect(draft).toEqual(["south", "north_b"]);
+    expect(draw(fy27, closed, draft)).toContain("· 2 selected");
+    // Opened again, the row is unchecked; an open branch shows its rows, not a count.
+    const open = draw(fy27, () => true, draft);
+    expect(open).not.toContain("branch-selected");
+    expect(open.split("<li ").find((i) => i.includes(">north_a</span>"))).toContain('aria-checked="false"');
+    expect(open.split("<li ").find((i) => i.includes(">north_b</span>"))).toContain('aria-checked="true"');
+    expect(draw(fy27, closed, [])).not.toContain("branch-selected");
+  });
+
+  it("Backspace or Delete on a chip removes it; other keys do nothing", async () => {
+    const list = await listGraphs(harness(ROWS_S).read);
+    const removed: string[] = [];
+    const chips = strip(["south", "top"], list, { remove: (a) => removed.push(a) });
+    const space = key(" ");
+    chips[0].label.onKeyDown!(space);
+    chips[0].label.onKeyDown!(key("Enter"));
+    expect(removed).toEqual([]);
+    expect(space.prevented).toBe(false);
+    const back = key("Backspace");
+    chips[1].label.onKeyDown!(back);
+    chips[0].x.onKeyDown!(key("Delete"));
+    expect(removed).toEqual(["top", "south"]);
+    expect(back.prevented).toBe(true);
+  });
+
+  it("clicking a chip's label shows its graph: every branch above it opens, without touching the selection", async () => {
+    const list = await listGraphs(harness(ROWS_S).read);
+    const tree = graphTree(list);
+    const shown: string[] = [];
+    const removed: string[] = [];
+    strip(["north_a"], list, { reveal: (a) => shown.push(a), remove: (a) => removed.push(a) })[0].label.onClick!();
+    expect([shown, removed]).toEqual([["north_a"], []]);
+    const path = branchPath(tree, "north_a")!;
+    expect(path.map((b) => b.label)).toEqual(["notes", "FY27", "North"]);
+    // The repository was closed by hand; the levels are closed by default.
+    const none = { query: "", canvas: [] as string[] };
+    const was = new Set([tree[0].key]);
+    expect(path.map((b) => branchOpen(b, { ...none, flipped: was }))).toEqual([false, false, false]);
+    const now = revealed(was, path, []);
+    expect(path.map((b) => branchOpen(b, { ...none, flipped: now }))).toEqual([true, true, true]);
+    expect(draw(tree[0], (b) => branchOpen(b, { ...none, flipped: now }), ["north_a"])).toContain('data-alias="north_a"');
+    // Branches already open stay open, and other branches are left as they were.
+    expect(revealed(now, path, [])).toEqual(now);
+    expect(revealed(new Set(), path, ["south"]).has(tree[0].children.find((c) => c.label === "FY27")!.key)).toBe(false);
+    // Only a row that opens is shown: the other folder's south is not where the selected south is.
+    expect(branchPath(tree, "south")!.map((b) => b.label)).toEqual(["notes", "FY27", "South"]);
+    expect(branchPath(tree, "nowhere")).toBeNull();
   });
 });
